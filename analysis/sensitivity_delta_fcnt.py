@@ -9,7 +9,7 @@ Steps (each one can be run separately, see --help):
 1. fetch:  stratified sample of devAddrs (by number of packets), packets fetched once from elastic
            search and cached locally (exact reception time in ms + frame counter)
 2. sweep:  flow identification for each value of DELTA, offline. Metrics vs the reference value
-           (the current DELTA_FCNT_ABS_MAX): number of flows, single-packet flows, PRR, adjusted
+           (the current DELTA_FCNT_ABS_MAX): number of flows, packets in single-packet flows, PRR, adjusted
            Rand index (ARI) of the partition of the packets
 3. synth:  ground truth by construction, from "clean" flows (one flow for the devAddr, high PRR):
            - collisions: two clean flows merged under the same devAddr -> are they separated? (ARI)
@@ -44,6 +44,7 @@ import numpy as np
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+import seaborn as sns
 plt.rcParams['pdf.fonttype'] = 42
 plt.rcParams['ps.fonttype'] = 42
 
@@ -104,11 +105,8 @@ FILENAME_SYNTH_COLLISIONS = DIR_DATA + 'synth_collisions' + SUFFIX_REF + '.csv'
 FILENAME_SYNTH_LOSSES = DIR_DATA + 'synth_losses' + SUFFIX_REF + '.csv'
 DIR_FIGURES = 'figures/'
 
-# colors: ordinal ramp (one hue, light -> dark, validated) for ordered series, categorical slots otherwise
-ORDINAL_RAMP = ["#84b9f3", "#519ced", "#2370cd", "#1757ac", "#0e3d7e"]
-CATEGORICAL = ["#257de0", "#f47230"]
 MARKERS = ["o", "s", "^", "D", "v"]
-COLOR_REF = "#9c9c9c"
+COLOR_REF = ".35"                        # vertical line for the reference value
 
 
 
@@ -236,6 +234,27 @@ def _sweep_one(devAddr):
     return(rows, prr_rows)
 
 
+def summarize_sweep(per_devAddr):
+    """ summary per stratum (+ all strata), from the per-devAddr results of the sweep """
+    def summarize(df):
+        ref = df[df['delta'] == DELTA_REF].set_index('devAddr')['nb_flows']
+        out = df.groupby('delta').apply(lambda g: pd.Series({
+            'nb_devAddrs': len(g),
+            'nb_flows': g['nb_flows'].sum(),
+            'nb_flows_rel_ref': g['nb_flows'].sum() / ref.sum(),
+            'share_single_pkt_flows': g['nb_flows_single'].sum() / g['nb_flows'].sum(),
+            'share_pkts_in_single': g['nb_flows_single'].sum() / g['nb_pkts'].sum(),
+            'ari_pkt_weighted': np.average(g['ari_vs_ref'], weights=g['nb_pkts']),
+            'share_devAddr_unchanged': (g['ari_vs_ref'] == 1).mean(),
+        }), include_groups=False)
+        return(out)
+    summary = pd.concat(
+        [summarize(g).assign(stratum=s) for s, g in per_devAddr.groupby('stratum')] + [summarize(per_devAddr).assign(stratum='all')]
+    ).reset_index()
+    summary.to_csv(FILENAME_SWEEP_SUMMARY, index=False)
+    return(summary)
+
+
 def sweep():
     devAddrs = pd.read_csv(FILENAME_SAMPLE, dtype={'devAddr': str})['devAddr']
     devAddrs = [d for d in devAddrs if os.path.exists(filename_packets(d))]
@@ -249,22 +268,7 @@ def sweep():
     per_devAddr.to_csv(FILENAME_SWEEP_DEVADDR, index=False)
     pd.DataFrame(prr_rows).to_csv(FILENAME_SWEEP_PRR, index=False)
 
-    # summary per stratum (+ all strata)
-    def summarize(df):
-        ref = df[df['delta'] == DELTA_REF].set_index('devAddr')['nb_flows']
-        out = df.groupby('delta').apply(lambda g: pd.Series({
-            'nb_devAddrs': len(g),
-            'nb_flows': g['nb_flows'].sum(),
-            'nb_flows_rel_ref': g['nb_flows'].sum() / ref.sum(),
-            'share_single_pkt_flows': g['nb_flows_single'].sum() / g['nb_flows'].sum(),
-            'ari_pkt_weighted': np.average(g['ari_vs_ref'], weights=g['nb_pkts']),
-            'share_devAddr_unchanged': (g['ari_vs_ref'] == 1).mean(),
-        }), include_groups=False)
-        return(out)
-    summary = pd.concat(
-        [summarize(g).assign(stratum=s) for s, g in per_devAddr.groupby('stratum')] + [summarize(per_devAddr).assign(stratum='all')]
-    ).reset_index()
-    summary.to_csv(FILENAME_SWEEP_SUMMARY, index=False)
+    summarize_sweep(per_devAddr)
     logger.info("sweep: results in " + FILENAME_SWEEP_SUMMARY)
 
 
@@ -359,11 +363,7 @@ def _style_axis(ax, ylabel, ylim=None):
     ax.set_ylabel(ylabel)
     if ylim is not None:
         ax.set_ylim(*ylim)
-    ax.grid(True, color='#e6e6e6', linewidth=0.6)
-    ax.set_axisbelow(True)
-    for side in ('top', 'right'):
-        ax.spines[side].set_visible(False)
-    ax.axvline(DELTA_REF, color=COLOR_REF, linestyle='--', linewidth=1, zorder=0)
+    ax.axvline(DELTA_REF, color=COLOR_REF, linestyle='--', linewidth=1.2, zorder=1.5)
 
 
 def _ref_handle():
@@ -371,61 +371,73 @@ def _ref_handle():
     return(matplotlib.lines.Line2D([], [], color=COLOR_REF, linestyle='--', linewidth=1, label="Reference value (" + str(DELTA_REF) + ")"))
 
 
-def _line(ax, x, y, i, label, colors=ORDINAL_RAMP):
-    ax.plot(x, y, color=colors[i], marker=MARKERS[i], markersize=5, linewidth=1.5, label=label,
-            markeredgecolor='white', markeredgewidth=0.8)
+def _lineplot(ax, data, y, hue, hue_order):
+    """ one line per value of hue, with markers (seaborn) """
+    sns.lineplot(data=data, x='delta', y=y, hue=hue, hue_order=hue_order, style=hue, style_order=hue_order,
+                 markers=MARKERS[:len(hue_order)], dashes=False, errorbar=None, ax=ax)
+
+
+def _legend(ax, title=None, **kwargs):
+    """ legend of the series + the reference value """
+    handles, labels = ax.get_legend_handles_labels()
+    ax.legend(handles=handles + [_ref_handle()], title=title, **kwargs)
+    return(handles + [_ref_handle()])
 
 
 def plot():
     os.makedirs(DIR_FIGURES, exist_ok=True)
-    summary = pd.read_csv(FILENAME_SWEEP_SUMMARY)
+    summary = summarize_sweep(pd.read_csv(FILENAME_SWEEP_DEVADDR, dtype={'devAddr': str}))
     prr = pd.read_csv(FILENAME_SWEEP_PRR)
     strata = [s[0] for s in STRATA]
+    summary = summary[summary['stratum'].isin(strata)]
+
+    sns.set()
+    sns.set_theme()
+    sns.set(font_scale=1)
 
     # -- real data: 4 panels, one series per stratum --
+    prr_median = prr.groupby(['stratum', 'delta'])['prr'].median().reset_index()
     fig, axes = plt.subplots(2, 2, figsize=(11, 7.5), sharex=True)
     panels = [
-        ('nb_flows_rel_ref', "Number of flows\n(relative to DELTA=" + str(DELTA_REF) + ")", None),
-        ('share_single_pkt_flows', "Share of single-packet flows", (0, 1)),
-        ('ari_pkt_weighted', "Adjusted Rand index vs DELTA=" + str(DELTA_REF) + "\n(packet-weighted)", (0, 1.02)),
+        (summary, 'nb_flows_rel_ref', "Number of flows\n(relative to DELTA=" + str(DELTA_REF) + ")", None),
+        (summary, 'share_pkts_in_single', "Share of packets\nin single-packet flows", (0, 1)),
+        (summary, 'ari_pkt_weighted', "Adjusted Rand index vs DELTA=" + str(DELTA_REF) + "\n(packet-weighted)", (0, 1.02)),
+        (prr_median, 'prr', "Median PRR of the flows\n(>= " + str(PRR_MIN_PKTS) + " packets)", (0, 1.02)),
     ]
-    for ax, (col, ylabel, ylim) in zip(axes.flat, panels):
-        for i, s in enumerate(strata):
-            d = summary[summary['stratum'] == s]
-            _line(ax, d['delta'], d[col], i, s)
+    for ax, (data, col, ylabel, ylim) in zip(axes.flat, panels):
+        _lineplot(ax, data, col, 'stratum', strata)
         _style_axis(ax, ylabel, ylim)
     axes.flat[0].set_yscale('log')
-    ax = axes.flat[3]
-    for i, s in enumerate(strata):
-        d = prr[prr['stratum'] == s].groupby('delta')['prr'].median()
-        if len(d) > 0:
-            _line(ax, d.index, d.values, i, s)
-    _style_axis(ax, "Median PRR of the flows\n(>= " + str(PRR_MIN_PKTS) + " packets)", (0, 1.02))
     for ax in axes[0]:
         ax.tick_params(labelbottom=True)
-    handles = axes.flat[0].get_legend_handles_labels()[0] + [_ref_handle()]
+    handles = _legend(axes.flat[0])
+    for ax in axes.flat:
+        ax.get_legend().remove()
     fig.legend(handles=handles, title="Packets per devAddr", loc='lower center', bbox_to_anchor=(0.5, 1.0), ncol=len(handles), frameon=False)
     fig.tight_layout()
     fig.savefig(DIR_FIGURES + "sensitivity_delta_fcnt_real" + SUFFIX_REF + ".pdf", bbox_inches="tight", pad_inches=0.02)
     plt.close(fig)
 
     # -- synthetic: collisions and losses --
-    fig, axes = plt.subplots(1, 2, figsize=(11, 3.8))
+    fig, axes = plt.subplots(1, 2, figsize=(12, 3.8))
     if os.path.exists(FILENAME_SYNTH_COLLISIONS):
-        col = pd.read_csv(FILENAME_SYNTH_COLLISIONS).groupby('delta')
-        ax = axes[0]
-        _line(ax, DELTAS, col['ari'].mean().reindex(DELTAS), 0, "Mean ARI vs ground truth", CATEGORICAL)
-        _line(ax, DELTAS, (col['ari'].apply(lambda a: (a == 1).mean())).reindex(DELTAS), 1, "Share perfectly separated", CATEGORICAL)
-        _style_axis(ax, "Collisions: 2 devices, same devAddr", (0, 1.02))
-        ax.legend(handles=ax.get_legend_handles_labels()[0] + [_ref_handle()], loc='lower right', frameon=False)
+        col = pd.read_csv(FILENAME_SYNTH_COLLISIONS).groupby('delta')['ari']
+        metrics = ["Mean ARI vs ground truth", "Share perfectly separated"]
+        data = pd.concat([
+            col.mean().rename('value').reset_index().assign(metric=metrics[0]),
+            col.apply(lambda a: (a == 1).mean()).rename('value').reset_index().assign(metric=metrics[1]),
+        ])
+        _lineplot(axes[0], data, 'value', 'metric', metrics)
+        _style_axis(axes[0], "Collisions: 2 devices, same devAddr", (0, 1.02))
+        _legend(axes[0], loc='lower right')
     if os.path.exists(FILENAME_SYNTH_LOSSES):
         los = pd.read_csv(FILENAME_SYNTH_LOSSES)
-        ax = axes[1]
-        for i, b in enumerate(BURST_SIZES):
-            d = los[los['burst'] == b].groupby('delta')['split'].mean().reindex(DELTAS)
-            _line(ax, DELTAS, d, i, str(b))
-        _style_axis(ax, "Losses: share of flows split", (0, 1.02))
-        ax.legend(handles=ax.get_legend_handles_labels()[0] + [_ref_handle()], title="Lost frames (burst)", loc='lower left', frameon=False)
+        los = los.groupby(['burst', 'delta'])['split'].mean().reset_index()
+        los['burst'] = los['burst'].astype(str)
+        bursts = [str(b) for b in BURST_SIZES]
+        _lineplot(axes[1], los, 'split', 'burst', bursts)
+        _style_axis(axes[1], "Losses: share of flows split", (0, 1.02))
+        _legend(axes[1], title="Lost frames (burst)", loc='center left', bbox_to_anchor=(1.01, 0.5))
     fig.tight_layout()
     fig.savefig(DIR_FIGURES + "sensitivity_delta_fcnt_synthetic" + SUFFIX_REF + ".pdf", bbox_inches="tight", pad_inches=0.02)
     plt.close(fig)
