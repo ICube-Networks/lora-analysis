@@ -12,7 +12,8 @@ Steps (each one can be run separately, see --help):
            (the current DELTA_FCNT_ABS_MAX): number of flows, packets in single-packet flows, PRR, adjusted
            Rand index (ARI) of the partition of the packets
 3. synth:  ground truth by construction, from "clean" flows (one flow for the devAddr, high PRR):
-           - collisions: two clean flows merged under the same devAddr -> are they separated? (ARI)
+           - collisions: two clean flows merged under the same devAddr, with a controlled offset of frame
+             counters between both devices -> are they separated? which share of packets is merged?
            - losses: a burst of L lost frames injected in a clean flow -> is the flow split?
 4. plot:   figures in figures/sensitivity_delta_fcnt_*.pdf (real data: one figure per metric), tables in the data directory (csv)
 
@@ -88,6 +89,7 @@ CLEAN_MIN_PKTS = 50             # at least this number of packets
 CLEAN_MIN_PRR = 0.5             # packet reception ratio (upper quartile of the flows)
 SYNTH_MAX_PKTS = 2000           # clean flows truncated to bound the computation time
 NB_COLLISIONS = 500             # number of pairs of flows merged
+FCNT_OFFSETS = [10, 100, 1000, 10000]           # offset of frame counters between both devices (collisions)
 BURST_SIZES = [10, 100, 1000, 5000, 20000]     # number of lost frames injected
 
 PRR_MIN_PKTS = 10               # PRR computed for the flows with at least this number of packets
@@ -298,18 +300,28 @@ def clean_flows():
 
 
 def _collision_one(task):
-    """ merge flow B into flow A (B shifted in time to start during A), and segment for each DELTA """
+    """ merge flow B into flow A: B shifted in time to start during A, and its frame counters shifted to start
+    at fCnt(A) + offset (fCnt of A at this time). For each offset and each DELTA:
+    - separated: the two devices are perfectly identified (ARI = 1)
+    - merged: share of the packets of B put in a flow that also contains packets of A
+    """
     (name_a, t_a, f_a), (name_b, t_b, f_b), u = task
     t_b = t_b - t_b[0] + t_a[0] + int(u * (t_a[-1] - t_a[0]))
+    fCnt_a_now = f_a[max(np.searchsorted(t_a, t_b[0]) - 1, 0)]
     t = np.concatenate([t_a, t_b])
-    f = np.concatenate([f_a, f_b])
     truth = np.concatenate([np.zeros(len(t_a), dtype=int), np.ones(len(t_b), dtype=int)])
     order = np.argsort(t, kind='stable')
-    t, f, truth = t[order].tolist(), f[order].tolist(), truth[order].tolist()
+    t, truth = t[order], truth[order]
     rows = []
-    for delta in DELTAS:
-        labels = eid.segment_flows(t, f, delta_fcnt=delta)[0]
-        rows.append({'flow_a': name_a, 'flow_b': name_b, 'delta': delta, 'ari': adjusted_rand_index(labels, truth), 'nb_flows': max(labels) + 1})
+    for offset in FCNT_OFFSETS:
+        f = np.concatenate([f_a, f_b - f_b[0] + fCnt_a_now + offset])[order]   # NB: not wrapped at 2^16
+        for delta in DELTAS:
+            labels = np.array(eid.segment_flows(t.tolist(), f.tolist(), delta_fcnt=delta)[0])
+            flows_with_a = np.unique(labels[truth == 0])
+            rows.append({'flow_a': name_a, 'flow_b': name_b, 'offset': offset, 'delta': delta,
+                         'ari': adjusted_rand_index(labels, truth),
+                         'merged': np.isin(labels[truth == 1], flows_with_a).mean(),
+                         'nb_flows': labels.max() + 1})
     return(rows)
 
 
@@ -416,19 +428,20 @@ def plot():
 
     # -- synthetic: one figure for the collisions, one for the losses --
     if os.path.exists(FILENAME_SYNTH_COLLISIONS):
-        col = pd.read_csv(FILENAME_SYNTH_COLLISIONS).groupby('delta')['ari']
-        metrics = ["Mean ARI vs ground truth", "Share perfectly separated"]
-        data = pd.concat([
-            col.mean().rename('value').reset_index().assign(metric=metrics[0]),
-            col.apply(lambda a: (a == 1).mean()).rename('value').reset_index().assign(metric=metrics[1]),
-        ])
-        fig, ax = plt.subplots(figsize=(6, 4))
-        _lineplot(ax, data, 'value', 'metric', metrics)
-        _style_axis(ax, "Collisions: 2 devices,\nsame devAddr", (0, 1.02))
-        _legend(ax, loc="lower center", bbox_to_anchor=(0.5, 1.01), ncol=2, frameon=False)
-        fig.tight_layout()
-        fig.savefig(DIR_FIGURES + "sensitivity_delta_fcnt_synthetic_collisions" + SUFFIX_REF + ".pdf", bbox_inches="tight", pad_inches=0.02)
-        plt.close(fig)
+        col = pd.read_csv(FILENAME_SYNTH_COLLISIONS)
+        col['separated'] = col['ari'] == 1
+        col = col.groupby(['offset', 'delta'])[['separated', 'merged']].mean().reset_index()
+        col['offset'] = col['offset'].astype(str)
+        offsets = [str(o) for o in FCNT_OFFSETS]
+        for name, y, ylabel in [('separated', 'separated', "Collisions: share of pairs\nperfectly separated"),
+                                ('merged', 'merged', "Collisions: share of packets\nof B merged with A")]:
+            fig, ax = plt.subplots(figsize=(6, 4))
+            _lineplot(ax, col, y, 'offset', offsets)
+            _style_axis(ax, ylabel, (0, 1.02))
+            _legend(ax, title="fCnt offset between both devices", loc="lower center", bbox_to_anchor=(0.5, 1.01), ncol=3, frameon=False)
+            fig.tight_layout()
+            fig.savefig(DIR_FIGURES + "sensitivity_delta_fcnt_synthetic_collisions_" + name + SUFFIX_REF + ".pdf", bbox_inches="tight", pad_inches=0.02)
+            plt.close(fig)
     if os.path.exists(FILENAME_SYNTH_LOSSES):
         los = pd.read_csv(FILENAME_SYNTH_LOSSES)
         los = los.groupby(['burst', 'delta'])['split'].mean().reset_index()
