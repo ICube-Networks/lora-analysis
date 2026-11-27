@@ -14,7 +14,7 @@ Steps (each one can be run separately, see --help):
 3. synth:  ground truth by construction, from "clean" flows (one flow for the devAddr, high PRR):
            - collisions: two clean flows merged under the same devAddr -> are they separated? (ARI)
            - losses: a burst of L lost frames injected in a clean flow -> is the flow split?
-4. plot:   figures in figures/sensitivity_delta_fcnt_*.pdf, tables in the data directory (csv)
+4. plot:   figures in figures/sensitivity_delta_fcnt_*.pdf (real data: one figure per metric), tables in the data directory (csv)
 
 The fetch step can be stopped and restarted (devAddrs already cached are skipped).
 """
@@ -359,7 +359,7 @@ def _style_axis(ax, ylabel, ylim=None):
     ax.set_xticks(DELTAS)
     ax.set_xticklabels([str(d) if d in (2, 10, 100, 1000, 10000, 65536) else '' for d in DELTAS])
     ax.minorticks_off()
-    ax.set_xlabel("DELTA_FCNT_ABS_MAX")
+    ax.set_xlabel("FCNT_DIFF")
     ax.set_ylabel(ylabel)
     if ylim is not None:
         ax.set_ylim(*ylim)
@@ -395,31 +395,26 @@ def plot():
     sns.set_theme()
     sns.set(font_scale=1)
 
-    # -- real data: 4 panels, one series per stratum --
+    # -- real data: one figure per metric, one series per stratum --
     prr_median = prr.groupby(['stratum', 'delta'])['prr'].median().reset_index()
-    fig, axes = plt.subplots(2, 2, figsize=(11, 7.5), sharex=True)
     panels = [
-        (summary, 'nb_flows_rel_ref', "Number of flows\n(relative to DELTA=" + str(DELTA_REF) + ")", None),
-        (summary, 'share_pkts_in_single', "Share of packets\nin single-packet flows", (0, 1)),
-        (summary, 'ari_pkt_weighted', "Adjusted Rand index vs DELTA=" + str(DELTA_REF) + "\n(packet-weighted)", (0, 1.02)),
-        (prr_median, 'prr', "Median PRR of the flows\n(>= " + str(PRR_MIN_PKTS) + " packets)", (0, 1.02)),
+        ('nb_flows', summary, 'nb_flows_rel_ref', "Number of flows\n(relative to FCNT_DIFF=" + str(DELTA_REF) + ")", None),
+        ('single_pkt', summary, 'share_pkts_in_single', "Share of packets\nin single-packet flows", (0, 1)),
+        ('ari', summary, 'ari_pkt_weighted', "Adjusted Rand index\nvs FCNT_DIFF=" + str(DELTA_REF), (0, 1.02)),
+        ('prr', prr_median, 'prr', "Median PRR of the flows\n(>= " + str(PRR_MIN_PKTS) + " packets)", (0, 1.02)),
     ]
-    for ax, (data, col, ylabel, ylim) in zip(axes.flat, panels):
+    for name, data, col, ylabel, ylim in panels:
+        fig, ax = plt.subplots(figsize=(6, 4))
         _lineplot(ax, data, col, 'stratum', strata)
         _style_axis(ax, ylabel, ylim)
-    axes.flat[0].set_yscale('log')
-    for ax in axes[0]:
-        ax.tick_params(labelbottom=True)
-    handles = _legend(axes.flat[0])
-    for ax in axes.flat:
-        ax.get_legend().remove()
-    fig.legend(handles=handles, title="Packets per devAddr", loc='lower center', bbox_to_anchor=(0.5, 1.0), ncol=len(handles), frameon=False)
-    fig.tight_layout()
-    fig.savefig(DIR_FIGURES + "sensitivity_delta_fcnt_real" + SUFFIX_REF + ".pdf", bbox_inches="tight", pad_inches=0.02)
-    plt.close(fig)
+        if col == 'nb_flows_rel_ref':
+            ax.set_yscale('log')
+        _legend(ax, title="Packets per devAddr", loc="lower center", bbox_to_anchor=(0.5, 1.01), ncol=3, frameon=False)
+        fig.tight_layout()
+        fig.savefig(DIR_FIGURES + "sensitivity_delta_fcnt_real_" + name + SUFFIX_REF + ".pdf", bbox_inches="tight", pad_inches=0.02)
+        plt.close(fig)
 
-    # -- synthetic: collisions and losses --
-    fig, axes = plt.subplots(1, 2, figsize=(12, 3.8))
+    # -- synthetic: one figure for the collisions, one for the losses --
     if os.path.exists(FILENAME_SYNTH_COLLISIONS):
         col = pd.read_csv(FILENAME_SYNTH_COLLISIONS).groupby('delta')['ari']
         metrics = ["Mean ARI vs ground truth", "Share perfectly separated"]
@@ -427,20 +422,25 @@ def plot():
             col.mean().rename('value').reset_index().assign(metric=metrics[0]),
             col.apply(lambda a: (a == 1).mean()).rename('value').reset_index().assign(metric=metrics[1]),
         ])
-        _lineplot(axes[0], data, 'value', 'metric', metrics)
-        _style_axis(axes[0], "Collisions: 2 devices, same devAddr", (0, 1.02))
-        _legend(axes[0], loc='lower right')
+        fig, ax = plt.subplots(figsize=(6, 4))
+        _lineplot(ax, data, 'value', 'metric', metrics)
+        _style_axis(ax, "Collisions: 2 devices,\nsame devAddr", (0, 1.02))
+        _legend(ax, loc="lower center", bbox_to_anchor=(0.5, 1.01), ncol=2, frameon=False)
+        fig.tight_layout()
+        fig.savefig(DIR_FIGURES + "sensitivity_delta_fcnt_synthetic_collisions" + SUFFIX_REF + ".pdf", bbox_inches="tight", pad_inches=0.02)
+        plt.close(fig)
     if os.path.exists(FILENAME_SYNTH_LOSSES):
         los = pd.read_csv(FILENAME_SYNTH_LOSSES)
         los = los.groupby(['burst', 'delta'])['split'].mean().reset_index()
         los['burst'] = los['burst'].astype(str)
         bursts = [str(b) for b in BURST_SIZES]
-        _lineplot(axes[1], los, 'split', 'burst', bursts)
-        _style_axis(axes[1], "Losses: share of flows split", (0, 1.02))
-        _legend(axes[1], title="Lost frames (burst)", loc='center left', bbox_to_anchor=(1.01, 0.5))
-    fig.tight_layout()
-    fig.savefig(DIR_FIGURES + "sensitivity_delta_fcnt_synthetic" + SUFFIX_REF + ".pdf", bbox_inches="tight", pad_inches=0.02)
-    plt.close(fig)
+        fig, ax = plt.subplots(figsize=(6, 4))
+        _lineplot(ax, los, 'split', 'burst', bursts)
+        _style_axis(ax, "Losses: share of flows split", (0, 1.02))
+        _legend(ax, title="Lost frames (burst)", loc="lower center", bbox_to_anchor=(0.5, 1.01), ncol=3, frameon=False)
+        fig.tight_layout()
+        fig.savefig(DIR_FIGURES + "sensitivity_delta_fcnt_synthetic_losses" + SUFFIX_REF + ".pdf", bbox_inches="tight", pad_inches=0.02)
+        plt.close(fig)
     logger.info("plot: figures in " + DIR_FIGURES + "sensitivity_delta_fcnt_*.pdf")
 
 
