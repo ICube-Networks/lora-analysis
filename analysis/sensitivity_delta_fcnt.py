@@ -66,7 +66,9 @@ logging.getLogger("fontTools.subset").setLevel(logging.WARNING)
 
 # values of DELTA_FCNT_ABS_MAX to test (the fCnt field in the frame header has 16 bits)
 DELTAS = [2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 65536]
-DELTA_REF = eid.DELTA_FCNT_ABS_MAX          # reference = current value
+# reference value: metrics "vs reference" and source flows of the synthetic tests
+# (the current value is eid.DELTA_FCNT_ABS_MAX)
+DELTA_REF = 2000
 
 # strata of devAddrs, by number of (non duplicated) packets: [min, max]
 # devAddrs with one packet only are not concerned (always one flow)
@@ -94,11 +96,12 @@ NB_PROC = 8
 # files
 DIR_DATA = myconfig.directory_data + '/sensitivity_delta_fcnt/'
 FILENAME_SAMPLE = DIR_DATA + 'sample.csv'
-FILENAME_SWEEP_DEVADDR = DIR_DATA + 'sweep_per_devAddr.csv'
-FILENAME_SWEEP_PRR = DIR_DATA + 'sweep_prr.csv'
-FILENAME_SWEEP_SUMMARY = DIR_DATA + 'sweep_summary.csv'
-FILENAME_SYNTH_COLLISIONS = DIR_DATA + 'synth_collisions.csv'
-FILENAME_SYNTH_LOSSES = DIR_DATA + 'synth_losses.csv'
+SUFFIX_REF = '_ref' + str(DELTA_REF)           # results depend on the reference value
+FILENAME_SWEEP_DEVADDR = DIR_DATA + 'sweep_per_devAddr' + SUFFIX_REF + '.csv'
+FILENAME_SWEEP_PRR = DIR_DATA + 'sweep_prr' + SUFFIX_REF + '.csv'
+FILENAME_SWEEP_SUMMARY = DIR_DATA + 'sweep_summary' + SUFFIX_REF + '.csv'
+FILENAME_SYNTH_COLLISIONS = DIR_DATA + 'synth_collisions' + SUFFIX_REF + '.csv'
+FILENAME_SYNTH_LOSSES = DIR_DATA + 'synth_losses' + SUFFIX_REF + '.csv'
 DIR_FIGURES = 'figures/'
 
 # colors: ordinal ramp (one hue, light -> dark, validated) for ordered series, categorical slots otherwise
@@ -134,12 +137,15 @@ def adjusted_rand_index(labels_a, labels_b):
     """ Adjusted Rand index between two partitions (1: identical, ~0: random agreement) """
     if list(labels_a) == list(labels_b):
         return(1.0)         # flows are numbered by order of creation: same partition <=> same labels
+    labels_a = np.asarray(labels_a, dtype='int64')
+    labels_b = np.asarray(labels_b, dtype='int64')
     n = len(labels_a)
-    contingency = pd.crosstab(np.asarray(labels_a), np.asarray(labels_b)).to_numpy()
     comb2 = lambda x: x * (x - 1) / 2
-    sum_ij = comb2(contingency).sum()
-    sum_a = comb2(contingency.sum(axis=1)).sum()
-    sum_b = comb2(contingency.sum(axis=0)).sum()
+    # sparse contingency table: only the non empty cells (a dense one may have billions of cells)
+    cells = np.unique(labels_a * (labels_b.max() + 1) + labels_b, return_counts=True)[1]
+    sum_ij = comb2(cells.astype(float)).sum()
+    sum_a = comb2(np.bincount(labels_a).astype(float)).sum()
+    sum_b = comb2(np.bincount(labels_b).astype(float)).sum()
     expected = sum_a * sum_b / comb2(n)
     max_index = (sum_a + sum_b) / 2
     if max_index == expected:
@@ -362,7 +368,7 @@ def _style_axis(ax, ylabel, ylim=None):
 
 def _ref_handle():
     """ legend entry for the vertical line (current value) """
-    return(matplotlib.lines.Line2D([], [], color=COLOR_REF, linestyle='--', linewidth=1, label="Current value (" + str(DELTA_REF) + ")"))
+    return(matplotlib.lines.Line2D([], [], color=COLOR_REF, linestyle='--', linewidth=1, label="Reference value (" + str(DELTA_REF) + ")"))
 
 
 def _line(ax, x, y, i, label, colors=ORDINAL_RAMP):
@@ -400,7 +406,7 @@ def plot():
     handles = axes.flat[0].get_legend_handles_labels()[0] + [_ref_handle()]
     fig.legend(handles=handles, title="Packets per devAddr", loc='lower center', bbox_to_anchor=(0.5, 1.0), ncol=len(handles), frameon=False)
     fig.tight_layout()
-    fig.savefig(DIR_FIGURES + "sensitivity_delta_fcnt_real.pdf", bbox_inches="tight", pad_inches=0.02)
+    fig.savefig(DIR_FIGURES + "sensitivity_delta_fcnt_real" + SUFFIX_REF + ".pdf", bbox_inches="tight", pad_inches=0.02)
     plt.close(fig)
 
     # -- synthetic: collisions and losses --
@@ -421,7 +427,7 @@ def plot():
         _style_axis(ax, "Losses: share of flows split", (0, 1.02))
         ax.legend(handles=ax.get_legend_handles_labels()[0] + [_ref_handle()], title="Lost frames (burst)", loc='lower left', frameon=False)
     fig.tight_layout()
-    fig.savefig(DIR_FIGURES + "sensitivity_delta_fcnt_synthetic.pdf", bbox_inches="tight", pad_inches=0.02)
+    fig.savefig(DIR_FIGURES + "sensitivity_delta_fcnt_synthetic" + SUFFIX_REF + ".pdf", bbox_inches="tight", pad_inches=0.02)
     plt.close(fig)
     logger.info("plot: figures in " + DIR_FIGURES + "sensitivity_delta_fcnt_*.pdf")
 
