@@ -345,6 +345,131 @@ def es_iter_pages_devAddr(devAddr):
 
 
 
+def segment_flows(epoch_ms, fCnt, delta_fcnt=DELTA_FCNT_ABS_MAX, delta_time=DELTA_INTERPKT_ABS_TIME_MAX):
+    """ Split the packets of one devAddr into flows (several devices may share the same devAddr)
+
+    A packet belongs to an existing flow (the first one in order of creation that matches) if:
+    1st condition: the difference for the sequence number is in [1, delta_fcnt[
+    2nd condition: the time between two packets does not exceed the max inter packet time X the max nb of missed packets
+    3rd condition: the time difference between two packets is in ]0, delta_time[
+    Else, a new flow is created.
+
+    Pure function (no I/O), also used by the sensitivity analysis of the parameters.
+
+    :param epoch_ms: reception time (epoch, ms) of the non duplicated packets, in chronological order
+
+    :param fCnt: their frame counters
+
+    :param delta_fcnt: max difference of frame counters inside a flow (excluded)
+
+    :param delta_time: max time between two consecutive packets of a flow, ms (excluded)
+
+    :returns: (flow_id, interpkt_time_ms, fCnt_diff), one value per packet. The flows are numbered
+              in order of creation. interpkt_time_ms and fCnt_diff are 0 for the first packet of a flow,
+              and interpkt_time_ms is normalized by fCnt_diff (time per frame).
+
+    :rtype: tuple of three lists
+    """
+
+    nb = len(epoch_ms)
+    flow_id = [0] * nb
+    interpkt_time_ms = [0] * nb
+    fCnt_diff = [0] * nb
+    nb_flows = 0
+
+    # candidate flows, in order of creation: [id, epochtime_last, fCnt_last, max_interpkt_time_ms]
+    # the packets are in chronological order: a flow idle for more than delta_time can never match
+    # again (3rd condition) -> removed from the candidates (same result, faster)
+    active_flows = []
+
+    for i in range(nb):
+        time_current = epoch_ms[i]
+        fCnt_current = fCnt[i]
+        found = None
+        expired = False
+
+        #search for an active flow to which the current packet may correspond
+        for flow in active_flows:
+            time_difference_ms = time_current - flow[1]
+            if time_difference_ms >= delta_time:
+                expired = True
+                continue
+            fCnt_difference = fCnt_current - flow[2]
+
+            if (1 <= fCnt_difference < delta_fcnt) \
+            and ((flow[3] == 0) or (flow[3] * 2 >= time_difference_ms / fCnt_difference))\
+            and (0 < time_difference_ms) :
+                found = flow
+                break  # exit loop since packet corresponds to the flow, no need to further iterate.
+
+        if expired:
+            active_flows = [flow for flow in active_flows if time_current - flow[1] < delta_time]
+
+        if found is not None:
+            # normalize the interpacket time by the number of frames I've missed (fnct_diff)
+            interpkt = time_difference_ms / fCnt_difference
+            found[1] = time_current
+            found[2] = fCnt_current
+            found[3] = max(found[3], interpkt)
+            flow_id[i] = found[0]
+            interpkt_time_ms[i] = interpkt
+            fCnt_diff[i] = fCnt_difference
+
+        #no flow exists -> create a new one
+        else:
+            active_flows.append([nb_flows, time_current, fCnt_current, 0])
+            flow_id[i] = nb_flows
+            nb_flows += 1
+
+    return(flow_id, interpkt_time_ms, fCnt_diff)
+
+
+
+def es_get_packets_devAddr(devAddr):
+    """ Get all the (non duplicated) packets of a devAddr, with their number of duplicates
+
+    :param devAddr: the devAddr to search in the DB.
+
+    :returns: dict of lists (one value per packet, chronological order): epoch_ms, fCnt, SF, time (ES string), phyPayload, _id, nb_duplicates
+              Raises an exception if a query fails
+
+    :rtype: dict
+    """
+
+    pkts = {'epoch_ms': [], 'fCnt': [], 'SF': [], 'time': [], 'phyPayload': [], '_id': [], 'nb_duplicates': []}
+
+    # _id of an original packet -> its index, to count the duplicates in O(1)
+    index_of_id = {}
+
+    for hits in es_iter_pages_devAddr(devAddr):
+        for current_packet_data in hits:
+            fields = current_packet_data["fields"]
+
+            # duplicate: count it for the original packet
+            # the original packet has already been processed since duplicates are packets received *later*
+            if fields["dup_infos.is_duplicate"][0] is True:
+                index = index_of_id.get(fields["dup_infos.copy_of"][0])
+
+                # bug: no original packet found -> discard this duplicated packet
+                if index is None:
+                    logger_preprocflow.error("No packet matches this duplicate " + fields["_id"][0] + " copy of " + fields["dup_infos.copy_of"][0])
+                else:
+                    pkts['nb_duplicates'][index] += 1
+                continue
+
+            index_of_id[fields["_id"][0]] = len(pkts['_id'])
+            pkts['epoch_ms'].append(current_packet_data["sort"][0])          # epoch time in ms
+            pkts['fCnt'].append(fields["extra_infos.phyPayload.macPayload.fhdr.fCnt"][0])
+            pkts['SF'].append(fields["txInfo.modulation.lora.spreadingFactor"][0])
+            pkts['time'].append(fields["time"][0])
+            pkts['phyPayload'].append(fields["phyPayload"][0])
+            pkts['_id'].append(fields["_id"][0])
+            pkts['nb_duplicates'].append(0)
+
+    return(pkts)
+
+
+
 def compute_flows_for_devAddr(devAddr):
     """ Get all the packets of a devAddr, split them into flows, and save the distribution of each flow
 
@@ -355,133 +480,49 @@ def compute_flows_for_devAddr(devAddr):
     :rtype: dict
     """
 
-    # get the list of packets for this devAddr
-    # -> data packets only (with a devAddr)
-    # -> ordered chronologically (by time), duplicates after their original packet
-
-    #list of flows for this devAddr: empty (we will add a flow when we detect a new one)
-    # each flow stores its distribution as a dict of columns (python lists): appending is O(1)
-    flows_for_thisDevAddr = []
-
-    # _id of an original packet -> (its flow, its row in the distribution), to count the duplicates in O(1)
-    row_of_id = {}
-
-    #for all the packets generated with this devAddr (page by page)
     try:
-        for hits in es_iter_pages_devAddr(devAddr):
-
-            # identification of the flows for all the packets
-            for current_packet_data in hits:
-                fields = current_packet_data["fields"]
-
-                # If duplicate, search the flow of the original packet
-                # the original packet has already been processed since duplicates are packets received *later*
-                if fields["dup_infos.is_duplicate"][0] is True:
-                    location = row_of_id.get(fields["dup_infos.copy_of"][0])
-
-                    # bug: no original packet found -> discard this duplicated packet
-                    if location is None:
-                        logger_preprocflow.error("No packet matches this duplicate " + fields["_id"][0] + " copy of " + fields["dup_infos.copy_of"][0])
-                    else:
-                        flow, row = location
-                        flow['distrib']['nb_duplicates'][row] += 1
-                    continue
-
-                # -- The rest of this loop corresponds to a non duplicated packet --
-
-                #info on the packet to handle
-                time_current = current_packet_data["sort"][0]       # epoch time in ms
-                fCnt_current = fields["extra_infos.phyPayload.macPayload.fhdr.fCnt"][0]
-                time_current_dt = _parse_es_time(fields["time"][0])
-                found = False
-
-                #search for an active flow to which the current packet may correspond
-                for flow in flows_for_thisDevAddr:
-                    time_difference_ms = time_current - flow['epochtime_last']
-                    fCnt_difference = fCnt_current - flow['fCnt_last']
-
-                    # is it same flow ?
-                    # 1st condition: the difference for the sequence number does not exceed a given DELTA value
-                    # 2nd condition: the time between two packets does not exceed the max inter packet time X the max nb of missed packets
-                    # 3rd condition: the time difference between two packets does not exceed MAX (= one week)
-                    if (1 <= fCnt_difference < DELTA_FCNT_ABS_MAX) \
-                    and ((flow['max_interpkt_time_ms'] == 0) or (flow['max_interpkt_time_ms'] * 2 >= time_difference_ms / fCnt_difference))\
-                    and (0 < time_difference_ms < DELTA_INTERPKT_ABS_TIME_MAX) :
-
-                        # ok, this packet corresponds to the flow
-                        found = True
-
-                        # normalize the interpacket time by the number of frames I've missed (fnct_diff)
-                        interpkt_time_ms = time_difference_ms / fCnt_difference
-
-                        # update info of this flow
-                        flow['epochtime_last'] = time_current
-                        flow['time_last'] = time_current_dt
-                        flow['fCnt_last'] = fCnt_current
-                        flow['max_interpkt_time_ms'] = max(flow['max_interpkt_time_ms'], interpkt_time_ms)
-
-                        # append a record at the end of the distrib
-                        distrib = flow['distrib']
-                        row_of_id[fields["_id"][0]] = (flow, len(distrib['_id']))
-                        distrib['interpkt_time_ms'].append(interpkt_time_ms)
-                        distrib['fCnt_diff'].append(fCnt_difference)
-                        distrib['fCnt'].append(fCnt_current)
-                        distrib['SF'].append(fields["txInfo.modulation.lora.spreadingFactor"][0])
-                        distrib['time'].append(time_current_dt)
-                        distrib['phyPayload'].append(fields["phyPayload"][0])
-                        distrib['_id'].append(fields["_id"][0])
-                        distrib['nb_duplicates'].append(0)          # not a duplicate
-
-                        break  # exit loop since packet corresponds to the flow, no need to further iterate.
-
-                #no flow exists -> create a new one for this devAddr
-                if found is False:
-                    flow = {
-                        'fCnt_1st': fCnt_current,
-                        'fCnt_last': fCnt_current,
-                        'time_1st': time_current_dt,
-                        'time_last': time_current_dt,
-                        'epochtime_last': time_current,
-                        'max_interpkt_time_ms': 0,
-                        'distrib': {
-                            'interpkt_time_ms' : [0],
-                            'fCnt_diff' : [0],
-                            'fCnt' : [fCnt_current],
-                            'SF' : [fields["txInfo.modulation.lora.spreadingFactor"][0]],
-                            'time' : [time_current_dt],
-                            'phyPayload' : [fields["phyPayload"][0]],
-                            '_id' : [fields["_id"][0]],        #new flow, so cannot be a duplicated packet
-                            'nb_duplicates' : [0]              #same reason
-                        }
-                    }
-                    flows_for_thisDevAddr.append(flow)
-                    row_of_id[fields["_id"][0]] = (flow, 0)
-
+        pkts = es_get_packets_devAddr(devAddr)
+        flow_id, interpkt_time_ms, fCnt_diff = segment_flows(pkts['epoch_ms'], pkts['fCnt'])
+        times = [_parse_es_time(t) for t in pkts['time']]
     except Exception as e :
         logger_preprocflow.critical("Error (Elastic search query or parsing of the response) for devAddr " + devAddr + " -> " + repr(e))
         return({"devAddr": devAddr, "pd_records": None})
 
-    if len(flows_for_thisDevAddr) == 0:
+    if len(flow_id) == 0:
         logger_preprocflow.error("No flow for the devAddr " + str(devAddr))
         return({"devAddr": devAddr, "pd_records": None})
 
+    # indexes of the packets of each flow (flows in order of creation)
+    packets_of_flow = [[] for _ in range(max(flow_id) + 1)]
+    for i, f in enumerate(flow_id):
+        packets_of_flow[f].append(i)
+
     #all flows must be saved (or more precisely, their distribution)
     records_summary = []
-    for flow in flows_for_thisDevAddr:
-        pd_distrib = pd.DataFrame(data=flow['distrib'])
+    for idx in packets_of_flow:
+        pd_distrib = pd.DataFrame(data={
+            'interpkt_time_ms': [interpkt_time_ms[i] for i in idx],
+            'fCnt_diff': [fCnt_diff[i] for i in idx],
+            'fCnt': [pkts['fCnt'][i] for i in idx],
+            'SF': [pkts['SF'][i] for i in idx],
+            'time': [times[i] for i in idx],
+            'phyPayload': [pkts['phyPayload'][i] for i in idx],
+            '_id': [pkts['_id'][i] for i in idx],
+            'nb_duplicates': [pkts['nb_duplicates'][i] for i in idx],
+        })
+        time_1st = times[idx[0]]
 
         #save the raw distribution (dataframe in a file)
-        save_distrib_to_disk(pd_distrib=pd_distrib, devAddr=devAddr, time_1st=flow['time_1st'])
+        save_distrib_to_disk(pd_distrib=pd_distrib, devAddr=devAddr, time_1st=time_1st)
 
         #extract the summarized record only
-        records_summary.append(pd.DataFrame(data=extract_flow_record(devAddr=devAddr, fCnt_1st=flow['fCnt_1st'], fCnt_last=flow['fCnt_last'],  time_1st=flow['time_1st'], time_last=flow['time_last'], pd_distrib=pd_distrib)))
+        records_summary.append(pd.DataFrame(data=extract_flow_record(devAddr=devAddr, fCnt_1st=pkts['fCnt'][idx[0]], fCnt_last=pkts['fCnt'][idx[-1]], time_1st=time_1st, time_last=times[idx[-1]], pd_distrib=pd_distrib)))
 
     return({"devAddr": devAddr, "pd_records": pd.concat(records_summary, ignore_index=True)})
 
 
 
-       
-      
+
 # --------------------------------------------------------
 #       DISK PERSISTENT STORAGE
 # --------------------------------------------------------

@@ -150,6 +150,8 @@ We implemented the following analysis:
 
 * `flow-distribution.py`: CDF of the traffic per gateway and device
 
+* `sensitivity_delta_fcnt.py`: sensitivity of the flow identification to `DELTA_FCNT_ABS_MAX` (stratified sample of devAddrs fetched once from elastic search, sweep of the parameter offline, synthetic collisions and losses as ground truth). Steps can be run separately: `python sensitivity_delta_fcnt.py [fetch] [sweep] [synth] [plot]`
+
 
 
 # Data 
