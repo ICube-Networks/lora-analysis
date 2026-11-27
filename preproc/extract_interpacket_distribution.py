@@ -82,6 +82,9 @@ DELTA_INTERPKT_ABS_TIME_MAX = 604800000  # 7 days
 # multiprocess
 NB_PROC_MAX = 8
 
+# periodic save of the results (seconds)
+SAVE_PERIOD_S = 900
+
 #debuging
 DEVADDR_STOP_BEFORE = ''
 DEVADDR_TEST_DEBUG_DEVADDR = '' #037d345d ' #021b94c2'
@@ -232,254 +235,248 @@ def extract_flow_record(devAddr, fCnt_1st, fCnt_last, time_1st, time_last, pd_di
 
 
 
-def es_query_get_devAddr_tx(devAddr, time_min):
-    """ Elastic query to get the list of inter packet time for a given devAddr
-        
+# one ES client per (worker) process, reused for all the queries of this process
+_clientES = None
+
+def _get_es_client():
+    global _clientES
+    if _clientES is None:
+        _clientES = tools.elasticsearch_open_connection()
+    return(_clientES)
+
+
+def _worker_init():
+    """ Initialization of each worker of the pool
+
+    ctrl-c is handled by the main process only (it terminates the pool)
+    """
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    _get_es_client()
+
+
+def _parse_es_time(es_time):
+    """ convert a time string from elastic search into a datetime """
+    return(datetime.strptime(tools.time.fixMicroseconds(es_time), DATE_FORMAT_ELASTICSEARCH))
+
+
+
+def es_query_get_devAddr_tx(devAddr, search_after=None, pit_id=None):
+    """ Elastic query to get one page of packets for a given devAddr
+
     :param devAddr: the devADDR to ask for
-    
-    :param time_min: the min mqqt_time in the query
-        
-    :returns: the elastic search response + the next time_min to ask for
-    
-    :rtype: elastic search json response + string
+
+    :param search_after: the sort values of the last hit of the previous page (None for the first page)
+
+    :param pit_id: id of a point in time (None: query the index directly)
+
+    :returns: the elastic search response (raises an exception if the query fails)
+
+    :rtype: elastic search json response
     """
 
+    logger_preprocflow.debug("New Elastic Search query for devAddr " + devAddr + " after " + str(search_after))
 
-    logger_preprocflow.info("New Elastic Search query for devAddr " + devAddr + " after [" + str(time_min) + ", " + str(False) + "]")
-               
+    query = tools.queries.QUERY_DATA_FOR_DEVADDR(devAddr)
+    if devAddr == DEVADDR_TEST_DEBUG_DEVADDR and len(DEVADDR_TEST_DEBUG_MINTIME) > 0:
+        query["bool"]["filter"].append({"range": {"time": {"gte": DEVADDR_TEST_DEBUG_MINTIME}}})
 
+    return(_get_es_client().search(
+        index = None if pit_id is not None else myconfig.index_name,     # the index is implied by the point in time
+        pit = None if pit_id is None else {"id": pit_id, "keep_alive": "5m"},
+        size = tools.queries.QUERY_NB_RESULT,
+        query = query,
+        fields=[
+            "time",
+            "extra_infos.phyPayload.macPayload.fhdr.fCnt",
+            "_id",
+            "phyPayload",
+            "dup_infos.copy_of",
+            "dup_infos.is_duplicate",
+            "txInfo.modulation.lora.spreadingFactor"
+        ],
+        sort=[
+            "time",
+            "dup_infos.is_duplicate"        # be careful, duplicates (1) must be ranked after the original packet
+        ],
+        search_after=search_after,          # None -> parameter omitted (first page)
+        source = False
+    ))
+
+
+
+def es_iter_pages_devAddr(devAddr):
+    """ Iterate over all the packets of a devAddr, page by page (chronological order)
+
+    Several packets may have the same sort values (time in ms, is_duplicate), typically duplicates.
+    A plain search_after would skip some of them at a page boundary: when more than one page is needed,
+    we use a point in time, which adds a unique tie-breaker (_shard_doc) to the sort.
+
+    :param devAddr: the devADDR to ask for
+
+    :returns: generator of pages (list of hits). Raises an exception if a query fails
+    """
+
+    # first page: most devAddrs have only a few packets -> one single query
+    hits = es_query_get_devAddr_tx(devAddr)["hits"]["hits"]
+    if len(hits) < tools.queries.QUERY_NB_RESULT:
+        yield hits
+        return
+
+    # more than one page -> restart from the beginning with a point in time
+    logger_preprocflow.debug("devAddr " + devAddr + ": several pages, uses a point in time")
+    clientES = _get_es_client()
+    pit_id = clientES.open_point_in_time(index=myconfig.index_name, keep_alive="5m")["id"]
     try:
-        clientES = tools.elasticsearch_open_connection()
- 
-        response = clientES.search(
-            index = myconfig.index_name,
-            size = tools.queries.QUERY_NB_RESULT,
-            pretty = True,
-            human = True,
-            query = tools.queries.QUERY_DATA_FOR_DEVADDR(devAddr),
-            fields=[
-                "time",
-                "extra_infos.phyPayload.macPayload.fhdr.fCnt",
-                "_id",
-                "phyPayload",
-                "dup_infos.copy_of",
-                "dup_infos.is_duplicate",
-                "txInfo.modulation.lora.spreadingFactor"
-            ],
-            sort=[
-                "time",
-                "dup_infos.is_duplicate"        # be careful, duplicates (1) must be ranked after the original packet
-            ],
-            search_after=[time_min, False],
-            source = False
-        )
-    
-    except:
-        return(None, None)
+        search_after = None
+        while True:
+            response = es_query_get_devAddr_tx(devAddr, search_after=search_after, pit_id=pit_id)
+            pit_id = response.get("pit_id", pit_id)
+            hits = response["hits"]["hits"]
+            if len(hits) > 0:
+                yield hits
+            if len(hits) < tools.queries.QUERY_NB_RESULT:
+                return
+            search_after = hits[-1]["sort"]         # includes the tie-breaker
+    finally:
+        try:
+            clientES.close_point_in_time(id=pit_id)
+        except Exception as e:
+            logger_preprocflow.warning("Cannot close the point in time: " + str(e))
 
-    
-    # dump the json response for debug (VERY verbose !!)
-    #logger_preprocflow.debug("GET_LIST:" + json.dumps(response.body, sort_keys=True, indent=4))
 
-    # next page for the query
-    length = len(response["hits"]["hits"])
-    time_min = response["hits"]["hits"][length-1]["fields"]["time"][0]
- 
-    return(response, time_min)
-    
-    
 
-def eq_query_get_interpkt(devAddr, queue):
-    """ Elastic query to get the list of inter packet time for a given devAddr
-        
-    :param the devAddr to search in the DB.
-        
-    :returns: a list of all inter packet time
-    
-    :rtype: list of durations
+def compute_flows_for_devAddr(devAddr):
+    """ Get all the packets of a devAddr, split them into flows, and save the distribution of each flow
+
+    :param devAddr: the devAddr to search in the DB.
+
+    :returns: {"devAddr": devAddr, "pd_records": dataframe with one summary row per flow (None if it failed)}
+
+    :rtype: dict
     """
 
- 
     # get the list of packets for this devAddr
     # -> data packets only (with a devAddr)
-    # -> without duplicates
-    # -> ordered chronologically (by time)
-    time_min = 0
-     
+    # -> ordered chronologically (by time), duplicates after their original packet
+
     #list of flows for this devAddr: empty (we will add a flow when we detect a new one)
+    # each flow stores its distribution as a dict of columns (python lists): appending is O(1)
     flows_for_thisDevAddr = []
-    
-    #for all the packets generated with this devAddr
-    while True:
-        #time_min is specified for a specific debug devaddr
-        if devAddr == DEVADDR_TEST_DEBUG_DEVADDR and time_min == 0 and len(DEVADDR_TEST_DEBUG_MINTIME) > 0:
-            time_min = DEVADDR_TEST_DEBUG_MINTIME
 
-        #send the elastic search query to the server
-        response, time_min = es_query_get_devAddr_tx(devAddr, time_min)
-        logger_preprocflow.debug("New Elastic Search query (" + str(tools.queries.QUERY_NB_RESULT) + " records at most)")
-        if response is None:
-            return(None)
-                
-        #no remaining response
-        if (len(response["hits"]) == 0):
-            logger_preprocflow.error("No packet matches for devAddr " + devAddr)
-            break
+    # _id of an original packet -> (its flow, its row in the distribution), to count the duplicates in O(1)
+    row_of_id = {}
 
-        # identification of the flows for all the packets
-        for i in range(0, len(response["hits"]["hits"])):
-            found = False
-            current_packet_data = response["hits"]["hits"][i]
-           
-            # If duplicate, search the flow of the original packet
-            # the original packet has already been processed since duplicates are packets received *later*
-            if current_packet_data["fields"]["dup_infos.is_duplicate"][0] is True:
+    #for all the packets generated with this devAddr (page by page)
+    try:
+        for hits in es_iter_pages_devAddr(devAddr):
 
-                for flow in flows_for_thisDevAddr:
-                
-                    # search for the row with this _id in the corresponding flow
-                    row_index = flow['pd_distrib'][ flow['pd_distrib']['_id'] == current_packet_data["fields"]["dup_infos.copy_of"][0]].index
-                    
-                    # one row has been found, increment the corresponding nb of duplicates
-                    if row_index.size > 0 :
-                        if current_packet_data["fields"]["dup_infos.copy_of"][0] not in flow['pd_distrib']['_id'].values :
-                            logger_preprocflow.error("No packet match while we have a row index!")
-                        
-                        flow['pd_distrib'].loc[row_index, 'nb_duplicates'] += 1
-                        found = True
-                        break
-               
-                        
-                # bug: no dup found -> discard this duplicated packet
-                if found is False:
-                    logger_preprocflow.error("No packet for this duplicate")
-                    logger_preprocflow.error("-----")
-                    logger_preprocflow.error("id: "+ current_packet_data["fields"]["_id"][0])
-                    logger_preprocflow.error("copy of : " + current_packet_data["fields"]["dup_infos.copy_of"][0])
-                    logger_preprocflow.error("------")
-                    #print(flows_for_thisDevAddr)
-                  
-                
-                    logger_preprocflow.error("No packet matches this duplicate " + current_packet_data["fields"]["_id"][0] + " copy of " + current_packet_data["fields"]["dup_infos.copy_of"][0])
-                    
+            # identification of the flows for all the packets
+            for current_packet_data in hits:
+                fields = current_packet_data["fields"]
+
+                # If duplicate, search the flow of the original packet
+                # the original packet has already been processed since duplicates are packets received *later*
+                if fields["dup_infos.is_duplicate"][0] is True:
+                    location = row_of_id.get(fields["dup_infos.copy_of"][0])
+
+                    # bug: no original packet found -> discard this duplicated packet
+                    if location is None:
+                        logger_preprocflow.error("No packet matches this duplicate " + fields["_id"][0] + " copy of " + fields["dup_infos.copy_of"][0])
+                    else:
+                        flow, row = location
+                        flow['distrib']['nb_duplicates'][row] += 1
                     continue
-                
-                # next packet, this duplicated packet is processed (or discarded)
-                continue
-                
-            # -- The rest of this loop corresponds to a non duplicated packet --
-            
-            #info on the packet to handle
-            time_current = current_packet_data["sort"][0]
-            fCnt_current = current_packet_data["fields"]["extra_infos.phyPayload.macPayload.fhdr.fCnt"][0]
 
-            #search for an active flow to which the current packet may correspond
-            for flow in flows_for_thisDevAddr:
-                time_difference_ms = time_current - flow['epochtime_last']      # epoch time = nb of seconds since 1970
-                fCnt_difference = fCnt_current - flow['fCnt_last']
-                
-   
-                # is it same flow ?
-                # 1st condition: the difference for the sequence number does not exceed a given DELTA value
-                # 2nd condition: the time between two packets does not exceed the max inter packet time X the max nb of missed packets
-                # 3rd condition: the time difference between two packets does not exceed MAX (= one week)
-                if (1 <= fCnt_difference < DELTA_FCNT_ABS_MAX) \
-                and ((flow['pd_distrib']['interpkt_time_ms'].max() == 0) or (flow['pd_distrib']['interpkt_time_ms'].max() * 2 >= time_difference_ms / fCnt_difference))\
-                and (0 < time_difference_ms < DELTA_INTERPKT_ABS_TIME_MAX) :
-                
-                    # ok, this packet corresponds to the flow
-                    found = True
-                                      
-                    # update info of this flow
-                    flow['epochtime_last'] = time_current
-                    flow['time_last'] = datetime.strptime(tools.time.fixMicroseconds(response["hits"]["hits"][i]["fields"]["time"][0]), DATE_FORMAT_ELASTICSEARCH)
-                    flow['fCnt_last'] = fCnt_current
+                # -- The rest of this loop corresponds to a non duplicated packet --
 
-                    # create a pandas record at the end of the distrib
-                    flow['pd_distrib'].loc[len(flow['pd_distrib'].index)] = [
-                        time_difference_ms / fCnt_difference,      # normalize the interpacket time by the number of frames I've missed (fnct_diff)
-                        fCnt_difference,
-                        fCnt_current,
-                        current_packet_data["fields"]["txInfo.modulation.lora.spreadingFactor"][0],
-                        datetime.strptime(tools.time.fixMicroseconds(current_packet_data["fields"]["time"][0]), DATE_FORMAT_ELASTICSEARCH),
-                        current_packet_data["fields"]["phyPayload"][0],
-                        current_packet_data["fields"]["_id"][0],
-                        0,                                        # not a duplicate
-                    ]
+                #info on the packet to handle
+                time_current = current_packet_data["sort"][0]       # epoch time in ms
+                fCnt_current = fields["extra_infos.phyPayload.macPayload.fhdr.fCnt"][0]
+                time_current_dt = _parse_es_time(fields["time"][0])
+                found = False
 
-                    break  # exit loop since packet corresponds to the flow, no need to further iterate.
-            
+                #search for an active flow to which the current packet may correspond
+                for flow in flows_for_thisDevAddr:
+                    time_difference_ms = time_current - flow['epochtime_last']
+                    fCnt_difference = fCnt_current - flow['fCnt_last']
 
-            
-            #no flow exists -> create a new one for this devAddr
-            if found is False:
-                try:
-                    record = {
-                        'interpkt_time_ms' : [0],
-                        'fCnt_diff' : [0],
-                        'fCnt' : [fCnt_current],
-                        'SF' : [current_packet_data["fields"]["txInfo.modulation.lora.spreadingFactor"][0]],
-                        'time' : [datetime.strptime(tools.time.fixMicroseconds(response["hits"]["hits"][i]["fields"]["time"][0]), DATE_FORMAT_ELASTICSEARCH)],
-                        'phyPayload' : [response["hits"]["hits"][i]["fields"]["phyPayload"][0]],
-                        '_id' : [current_packet_data["fields"]["_id"][0]],        #new flow, so cannot be a duplicated packet
-                        'nb_duplicates' : [0]                                     #same reason
-                    }
-                    
-                    # a new flow is created
-                    flows_for_thisDevAddr.append({
+                    # is it same flow ?
+                    # 1st condition: the difference for the sequence number does not exceed a given DELTA value
+                    # 2nd condition: the time between two packets does not exceed the max inter packet time X the max nb of missed packets
+                    # 3rd condition: the time difference between two packets does not exceed MAX (= one week)
+                    if (1 <= fCnt_difference < DELTA_FCNT_ABS_MAX) \
+                    and ((flow['max_interpkt_time_ms'] == 0) or (flow['max_interpkt_time_ms'] * 2 >= time_difference_ms / fCnt_difference))\
+                    and (0 < time_difference_ms < DELTA_INTERPKT_ABS_TIME_MAX) :
+
+                        # ok, this packet corresponds to the flow
+                        found = True
+
+                        # normalize the interpacket time by the number of frames I've missed (fnct_diff)
+                        interpkt_time_ms = time_difference_ms / fCnt_difference
+
+                        # update info of this flow
+                        flow['epochtime_last'] = time_current
+                        flow['time_last'] = time_current_dt
+                        flow['fCnt_last'] = fCnt_current
+                        flow['max_interpkt_time_ms'] = max(flow['max_interpkt_time_ms'], interpkt_time_ms)
+
+                        # append a record at the end of the distrib
+                        distrib = flow['distrib']
+                        row_of_id[fields["_id"][0]] = (flow, len(distrib['_id']))
+                        distrib['interpkt_time_ms'].append(interpkt_time_ms)
+                        distrib['fCnt_diff'].append(fCnt_difference)
+                        distrib['fCnt'].append(fCnt_current)
+                        distrib['SF'].append(fields["txInfo.modulation.lora.spreadingFactor"][0])
+                        distrib['time'].append(time_current_dt)
+                        distrib['phyPayload'].append(fields["phyPayload"][0])
+                        distrib['_id'].append(fields["_id"][0])
+                        distrib['nb_duplicates'].append(0)          # not a duplicate
+
+                        break  # exit loop since packet corresponds to the flow, no need to further iterate.
+
+                #no flow exists -> create a new one for this devAddr
+                if found is False:
+                    flow = {
                         'fCnt_1st': fCnt_current,
                         'fCnt_last': fCnt_current,
-                        'time_1st': datetime.strptime(tools.time.fixMicroseconds(response["hits"]["hits"][i]["fields"]["time"][0]), DATE_FORMAT_ELASTICSEARCH),
-                        'time_last': datetime.strptime(tools.time.fixMicroseconds(response["hits"]["hits"][i]["fields"]["time"][0]), DATE_FORMAT_ELASTICSEARCH),
+                        'time_1st': time_current_dt,
+                        'time_last': time_current_dt,
                         'epochtime_last': time_current,
-                        'pd_distrib': pd.DataFrame(data=record)
-                    })
-                except Exception as e :
-                    logger_preprocflow.critical("An error occured when parsing an ES response -> "+ str(e))
-                    logger_preprocflow.critical("response:")
-                    logger_preprocflow.critical(response)
-                    exit(7)
-      
-        #stops if we have less than QUERY_SIZE elements, it was the last response
-        if (len(response["hits"]["hits"]) < tools.queries.QUERY_NB_RESULT):
-            break
+                        'max_interpkt_time_ms': 0,
+                        'distrib': {
+                            'interpkt_time_ms' : [0],
+                            'fCnt_diff' : [0],
+                            'fCnt' : [fCnt_current],
+                            'SF' : [fields["txInfo.modulation.lora.spreadingFactor"][0]],
+                            'time' : [time_current_dt],
+                            'phyPayload' : [fields["phyPayload"][0]],
+                            '_id' : [fields["_id"][0]],        #new flow, so cannot be a duplicated packet
+                            'nb_duplicates' : [0]              #same reason
+                        }
+                    }
+                    flows_for_thisDevAddr.append(flow)
+                    row_of_id[fields["_id"][0]] = (flow, 0)
 
+    except Exception as e :
+        logger_preprocflow.critical("Error (Elastic search query or parsing of the response) for devAddr " + devAddr + " -> " + repr(e))
+        return({"devAddr": devAddr, "pd_records": None})
+
+    if len(flows_for_thisDevAddr) == 0:
+        logger_preprocflow.error("No flow for the devAddr " + str(devAddr))
+        return({"devAddr": devAddr, "pd_records": None})
 
     #all flows must be saved (or more precisely, their distribution)
+    records_summary = []
     for flow in flows_for_thisDevAddr:
- 
-        #print(flow['pd_distrib'].to_string())
-        
+        pd_distrib = pd.DataFrame(data=flow['distrib'])
+
         #save the raw distribution (dataframe in a file)
-        save_distrib_to_disk(pd_distrib=flow['pd_distrib'], devAddr=devAddr, time_1st=flow['time_1st'])
-        
+        save_distrib_to_disk(pd_distrib=pd_distrib, devAddr=devAddr, time_1st=flow['time_1st'])
 
         #extract the summarized record only
-        record_summary = extract_flow_record(devAddr=devAddr, fCnt_1st=flow['fCnt_1st'], fCnt_last=flow['fCnt_last'],  time_1st=flow['time_1st'], time_last=flow['time_last'], pd_distrib=flow['pd_distrib'])
-          
-        # the individual values are not anymore useful
-        del(flow['pd_distrib'])
+        records_summary.append(pd.DataFrame(data=extract_flow_record(devAddr=devAddr, fCnt_1st=flow['fCnt_1st'], fCnt_last=flow['fCnt_last'],  time_1st=flow['time_1st'], time_last=flow['time_last'], pd_distrib=pd_distrib)))
 
-         
-        #add this flow to the list of flows for this devAddr
-        if 'pd_these_flows' not in locals():
-            pd_these_flows = pd.DataFrame(data=record_summary)
-        else:
-            pd_these_flows = pd.concat([pd_these_flows, pd.DataFrame(data=record_summary)], ignore_index=True)
-  
-
-    if 'pd_these_flows' not in locals():
-        logger_preprocflow.error("No flow for the devAddr " + str(devAddr))
-        return(None)
-
-    logger_preprocflow.info("child for devAddr " + devAddr + " has terminated")
-
-    #push the result to the queue
-    result = {
-        "devAddr": devAddr,
-        "pd_records": pd_these_flows
-    }
-    queue.put(result)
+    return({"devAddr": devAddr, "pd_records": pd.concat(records_summary, ignore_index=True)})
 
 
 
@@ -627,58 +624,43 @@ class Application:
 
     def __init__( self, pd_all_flows ):
         """ Creation of the app object
-        
+
         """
-        signal.signal(signal.SIGINT, lambda signal, frame: self._signal_handler() ) # protection against CTRL-C
-        
         #properties
         self.pd_all_flows = pd_all_flows
-        self.queue = mp.Queue()
-        self.proc_list = []
+        self.pending_records = []        # results not yet concatenated into pd_all_flows (one single concat is much faster)
 
 
-    def _signal_handler( self ):
-        """ Ctrl-c has been pressed
-        
-        """
-        
-        #retrieve recent results that just terminated
-        while not self.queue.empty():
-            result = self.queue.get()
-            self.put_queued_result_in_dataframe(result)
-            
-            
-        # save the pandas frame to the disk
-        save_to_disk(app.pd_all_flows)
-        for proc in app.proc_list:
-            print("kill proc " + proc.name)
-            proc.kill()
-        exit(0)
+    def flush_results(self):
+        """ Concatenate the pending results into pd_all_flows """
+        frames = [df for df in [self.pd_all_flows] + self.pending_records if not df.empty]
+        if len(frames) > 0:
+            self.pd_all_flows = pd.concat(frames, ignore_index=True)
+        self.pending_records = []
 
 
-        
-       
-    # dequeue one element to store in in the resulting dataframe
-    def put_queued_result_in_dataframe(self, result):
+    def save(self):
+        """ Save to the disk all the results obtained so far """
+        self.flush_results()
+        save_to_disk(self.pd_all_flows)
+        logger_preprocflow.info("> " + str(len(self.pd_all_flows)) + " flows saved to " + FILENAME_DF)
+
+
+    # store one result (one devAddr)
+    def put_result_in_dataframe(self, result):
         pd_records = result['pd_records']
         devAddr = result['devAddr']
-        
-        
-        # concatenation to the global pandaframe
+
         if pd_records is not None :
-            if self.pd_all_flows.empty is True:
-                self.pd_all_flows = pd_records
-            else:
-                self.pd_all_flows = pd.concat([self.pd_all_flows, pd_records], ignore_index=True)
+            self.pending_records.append(pd_records)
 
             #logs
             logger_preprocflow.info("\t" + devAddr + "\t" + str(pd_records.shape[0]) + "\t\t" + str(pd_records["nb_pkts"].sum())  )
-            logger_preprocflow.debug("memory: "+ str(sys.getsizeof(self.pd_all_flows) / (1024 * 1024)) + " MB")
         else:
             logger_preprocflow.info("\t" + devAddr + " is faulty (pd_records is None) \t0" )
             # NB: this record has failed, but the corresponding devAddr will not be registered
             # as processed. Will be considered during the next execution
-   
+
     def MainLoop( self ):
         """ Ask for all the packets for each devAddr to store info in a pandas dataframe
                     
@@ -691,8 +673,8 @@ class Application:
         #get the list of devaddrs in the elastic search DB
         else :
             devAddr_pending_df = es_query_get_devAddr()
-            #print(devAddr_pending_df)
-            devAddr_list = devAddr_pending_df['devAddr']
+            # the largest devAddrs first: avoids a long tail with one worker processing a huge devAddr alone at the end
+            devAddr_list = devAddr_pending_df.sort_values('doc_count', ascending=False, kind='stable')['devAddr']
 
 
         # empty pandas dataframe (none read from the disk) -> let's create it
@@ -736,50 +718,38 @@ class Application:
         logger_preprocflow.info("\tdevAddr\t\tNb flows\tNb pkts")
     
     
-        if __name__ == '__main__':
+        devAddr_list = list(devAddr_list)
 
-        
-            for devAddr in devAddr_list :
-            
-                # debug to stop before this devAddr
-                if DEVADDR_STOP_BEFORE == devAddr:
-                    logger_preprocflow.info("------- Application interrupted -- Stop before " + DEVADDR_STOP_BEFORE  + "  ----- ")
-                    break
-            
-                # read the queue (possible several results were queued)
-                if self.queue.empty():
-                    time.sleep(0.5)
-                while not self.queue.empty():
-                    result = self.queue.get()
-                    self.put_queued_result_in_dataframe(result)
-                    
-                # remove terminated process
-                while len(self.proc_list) >= NB_PROC_MAX:
-                    for proc in self.proc_list:
-                        if proc.is_alive() is False:
-                            logger_preprocflow.info(proc.name + " has terminated")
-                            self.proc_list.remove(proc)
-                    #sleep to avoid wasting computational resources
-                    if len(self.proc_list) >= NB_PROC_MAX :
-                        time.sleep(0.5)
-                    logger_preprocflow.info(str(len(self.proc_list)) + " running processes")
+        # debug to stop before this devAddr
+        if DEVADDR_STOP_BEFORE in devAddr_list:
+            logger_preprocflow.info("------- Stop before " + DEVADDR_STOP_BEFORE  + "  ----- ")
+            devAddr_list = devAddr_list[:devAddr_list.index(DEVADDR_STOP_BEFORE)]
 
-                # Start a new provess for the new devaddr
-                # get the new record(s) for this devAddr (one record per flow)
-                proc = mp.Process(target=eq_query_get_interpkt, args=(devAddr, self.queue, ))
-                proc.start()
-                self.proc_list.append(proc)
-                logger_preprocflow.info(proc.name + " has started (devAddr =" +  devAddr + ")")
-                #print(pd_records.to_string())
+        # debug mode: one devAddr, in this process
+        if len(DEVADDR_TEST_DEBUG_DEVADDR) > 0:
+            self.put_result_in_dataframe(compute_flows_for_devAddr(DEVADDR_TEST_DEBUG_DEVADDR))
+            print("------- Application interrupted -- DEVADDR_TEST_DEBUG  ----- ")
+            return
 
+        # a pool of workers processes the devAddrs, results are handled as soon as they are available
+        # ctrl-c: the pool is terminated, and the results obtained so far are saved (by the caller)
+        pool = mp.Pool(NB_PROC_MAX, initializer=_worker_init)
+        last_save = time.monotonic()
+        try:
+            for result in pool.imap_unordered(compute_flows_for_devAddr, devAddr_list):
+                self.put_result_in_dataframe(result)
 
-                #stop for the debug addr
-                if DEVADDR_TEST_DEBUG_DEVADDR == devAddr:
-                    print("------- Application interrupted -- DEVADDR_TEST_DEBUG  ----- ")
-                    exit(0)
+                # periodic save, to not lose everything in case of crash
+                if time.monotonic() - last_save > SAVE_PERIOD_S:
+                    self.save()
+                    last_save = time.monotonic()
 
-                
-                
+            pool.close()
+        except KeyboardInterrupt:
+            logger_preprocflow.info("------- Application interrupted (ctrl-c) -- saving the results ----- ")
+            pool.terminate()
+        pool.join()
+
 
       
       
@@ -808,12 +778,11 @@ if __name__ == "__main__":
     # encapsulated in a class to be able to stop the computation with a ctrl-c
     app = Application(pd_all_flows)
     app.MainLoop()
- 
-   
-                     
+
     # ---- disk -----
-    # save the pandas frame to the disk
-    save_to_disk(app.pd_all_flows)
+    # save the pandas frame to the disk (not in debug mode: it contains only one devAddr)
+    if len(DEVADDR_TEST_DEBUG_DEVADDR) == 0:
+        app.save()
 
 
      

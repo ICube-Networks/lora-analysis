@@ -419,9 +419,9 @@ class queries:
               "filter" : [
                     {"term": {"extra_infos.phyPayload.mhdr.mType": "2"}},
                     #{"match": {"txInfo.modulation.type": "LORA"}},
-                    {"match":  {"extra_infos.phyPayload.macPayload.fhdr.devAddr": devAddr }},
-              ],
-              "must": [
+                    # exact match on the keyword field (faster than an analyzed match query)
+                    {"term":  {"extra_infos.phyPayload.macPayload.fhdr.devAddr.keyword": devAddr }},
+                    # filter context: no scoring needed
                     {"exists": {"field": "dup_infos.is_duplicate" } },
               ],
             }
