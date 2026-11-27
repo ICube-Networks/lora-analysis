@@ -76,7 +76,7 @@ FILENAME_DF = myconfig.directory_data+'/dataset.parquet'# the name of the file t
 FILENAME_DISTRIB = myconfig.directory_data+'/distrib_'  # the prefix of the filenames for the distribution
 
 # conditions for a new flow
-DELTA_FCNT_ABS_MAX = 10000              # absolute diff: if the counter diff exceeds DELTA
+DELTA_FCNT_ABS_MAX = 2000               # absolute diff: if the counter diff exceeds DELTA (cf. analysis/sensitivity_delta_fcnt.py)
 DELTA_INTERPKT_ABS_TIME_MAX = 604800000  # 7 days
 
 # multiprocess
