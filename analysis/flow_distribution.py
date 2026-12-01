@@ -83,7 +83,7 @@ def plot_interpkt_time_distribution_grid(pd_all_flows, plot_list, count, nb_cols
     """
     sns.set()
     sns.set_theme()
-    sns.set(font_scale=1/math.pow(len(plot_list), 1/3))
+    sns.set(font_scale=2.5/math.pow(len(plot_list), 1/3))
 
     #a grid of plots
     fig, axs = plt.subplots(ncols=nb_cols, nrows=math.ceil(count/nb_cols))
@@ -133,7 +133,7 @@ def plot_interpkt_time_distribution_grid(pd_all_flows, plot_list, count, nb_cols
             )
 
         g.set_xticks(xvalues, labels=labels)
-        g.set(xlabel="inter pkt time ("+ str(pd_distrib['interpkt_time_min'].size)+" pkts,@="+pd_all_flows.iloc[plot_list[g_id]]['devAddr']+ ")", ylabel='Cumulative Distribution')
+        g.set(xlabel="inter pkt time ("+ str(pd_distrib['interpkt_time_min'].size)+" pkts,@="+pd_all_flows.iloc[plot_list[g_id]]['devAddr']+ ")", ylabel='Cumulative\nDistribution')
          
         #debug
         logger_flow.info(
@@ -160,20 +160,20 @@ def plot_interpkt_ecdf(values, figname, xlabel, xtics_vals, xtics_names):
     """
     sns.set()
     sns.set_theme()
-    sns.set(font_scale=1)
+    sns.set(font_scale=3)
       
     g = sns.ecdfplot(
         values,
         log_scale=True
     )
-    plt.xlabel(xlabel, fontsize=12)
-    plt.ylabel('Cumulative Distribution', fontsize=12)
+    plt.xlabel(xlabel, fontsize=25)
+    plt.ylabel('Cumulative Distribution')
 
     # remove values under 1s from the x-coordinates
     g.set(xlim=(values.min(), values.max()))
     
     #label with the typical units of time
-    g.set_xticks(xtics_vals, labels=xtics_names, fontsize=11)
+    g.set_xticks(xtics_vals, labels=xtics_names)
         
     #save figure
     plt.tight_layout(pad=1.0, h_pad=None, w_pad=None)
@@ -233,7 +233,9 @@ def plot_PRR_distrib(pd_all_flows):
         values,
         log_scale=False
     )
-    g.set(xlabel='Packet Reception Rate', ylabel='Cumulative Distribution')
+    plt.xlabel('Packet Reception Rate', fontsize=16)
+    plt.ylabel('Cumulative Distribution', fontsize=16)
+    
     
     # remove values under 1s from the x-coordinates
     #g.set(xlim=(values.min(), values.max()))
@@ -408,8 +410,10 @@ def plot_nbdups_prr(pd_all_flows):
         size="nb_pkts",
         sizes=(15, 200)
     )
-    g.set(xlabel='Mean number of duplicates received', ylabel='Average packet Reception Rate')
-
+    plt.xlabel('Mean number of duplicates received', fontsize=16)
+    plt.ylabel('Average packet Reception Rate', fontsize=16)
+    
+    
     #save figure
     g.figure.savefig("figures/flow_nbdups_PRR_pairplot.png", dpi=250)
 

@@ -131,7 +131,8 @@ def plot_SF(results_df):
 
     # common
     axes = g.axes.flat[0]
-    g.set(xlabel='Date', ylabel='Number of packets per day')
+    plt.xlabel('Date', fontsize=14)
+    plt.ylabel('Number of packets', fontsize=14)
     g.set(ylim=(0, None))
 
     # formating dates: autoformatter to convert the whole duration into something human friendly, with the right size for the xlabel
