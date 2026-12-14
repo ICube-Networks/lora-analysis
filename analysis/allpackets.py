@@ -47,6 +47,7 @@ import pandas as pd
 import sys, getopt
 import random
 import base64
+import collections
 
 #logs
 import logging
@@ -61,100 +62,86 @@ logging.basicConfig(stream=sys.stdout)
       
         
 def es_query_get_pkt_size():
-    """ Elastic query to get a list of the packet size
-     
-    :param clientES is an active connection to an elastic search server
-    
-    :returns: a list of all devAddrs
-    
-    :rtype: list of string
+    """ Elastic query to get the size of all the (non duplicated) packets
+
+    All the documents are read, page by page, with a point in time: the tie-breaker _shard_doc
+    gives a unique sort key, so that no packet is skipped at a page boundary.
+    The packets are aggregated per (devAddr, size) on the fly (bounded memory).
+
+    :returns: a dataframe with the columns devAddr, pk_size (bytes) and count (number of packets)
+
+    :rtype: DataFrame
     """
 
     clientES = tools.elasticsearch_open_connection()
+    field_devAddr = "extra_infos.phyPayload.macPayload.fhdr.devAddr.keyword"
 
-
-    #Until we have no more doc
+    counts = collections.Counter()      # (devAddr, size) -> number of packets
     pagination_count = 0
-    list_pkt_size = []
-    minkey = 0
-    
-    while True:
+    nb_pkts = 0
+    pit_id = clientES.open_point_in_time(index=myconfig.index_name, keep_alive="5m")["id"]
+    try:
+        search_after = None
+        while True:
+            try:
+                response = clientES.options(
+                    request_timeout=3000
+                ).search(
+                    pit={"id": pit_id, "keep_alive": "5m"},      # the index is implied by the point in time
+                    size=tools.queries.QUERY_NB_RESULT,
+                    query=tools.queries.QUERY_EXTRAINFO_EXIST_NODUP,
+                    source=False,
+                    fields=["phyPayload", field_devAddr],
+                    sort=["_shard_doc"],
+                    search_after=search_after,                  # None -> parameter omitted (first page)
+                )
+            #exception in the ES query
+            except Exception as e:
+                logger.error("Elastic search query failed (page " + str(pagination_count) + "): " + repr(e))
+                exit(66)
 
+            pit_id = response.get("pit_id", pit_id)
+            hits = response["hits"]["hits"]
+
+            # size of each packet: length of the decoded phyPayload (base64), in bytes
+            for document in hits:
+                fields = document["fields"]
+                devAddr = fields[field_devAddr][0] if field_devAddr in fields else None
+                counts[(devAddr, len(base64.b64decode(fields["phyPayload"][0])))] += 1
+            nb_pkts += len(hits)
+
+            pagination_count = pagination_count + 1
+            if pagination_count % 100 == 0:
+                logger.info("\tpage " + str(pagination_count) + ", " + str(nb_pkts) + " packets")
+
+            # no more record
+            if len(hits) < tools.queries.QUERY_NB_RESULT:
+                logger.debug("Elastic search: last page")
+                break
+            search_after = hits[-1]["sort"]         # includes the tie-breaker
+    finally:
         try:
-            response = clientES.options(
-                request_timeout=3000
-            ).search(
-                index=myconfig.index_name,
-                size=tools.queries.QUERY_NB_RESULT,
-                pretty=True,
-                human=True,
-                query=tools.queries.QUERY_EXTRAINFO_EXIST_NODUP,
-                source = False,
-                fields=[
-                    "time",
-                    "phyPayload",
-                    "extra_infos.phyPayload.macPayload.fhdr.devAddr.keyword",
-                    "_id",
-                    "extra_infos.random"
-                ],
-                sort=[extra_infos.random], #use the random field to avoid scripted queries (too slow)
-                #{
-                #    "_script": {
-                #        "type": "number",
-                #        #index with a hash of the PHY + time (to have the same key each time)
-                #        "script": "return(Math.abs(doc['phyPayload.keyword'].hashCode() + doc['time'].hashCode()));",
-                #        "order": "asc",
-                #    },
-                #}],
-                search_after=[minkey],
-            )
-    
-        #exception in the ES query
+            clientES.close_point_in_time(id=pit_id)
         except Exception as e:
-            print(e)
-            #print(e.message)
-            #print(e.meta)
-            #print(e.body)
-            exit(66)
-        
-        
-        #keep the next min key
-        length = len(response["hits"]["hits"])
-        minkey = response['hits']['hits'][length-1]['sort'][0]
-        
-        # for the next page
-        pagination_count = pagination_count + 1
-        print("page "+ str(pagination_count))
-        
-        # no more record
-        if (length == 0) or (pagination_count >= 50) :      #in the dataset 26,032 x 10,000 records...
-            logger.debug("Elastic search: last page for the aggregate query")
-            break;
-         
-        #transform the fields in a dataframe
-        df = pd.DataFrame.from_dict([document['fields'] for document in response['hits']['hits']])
-        
-        #concatenate the new dataframe with the previous one (accumulation)
-        if 'pkt_size_df' in locals():
-            pkt_size_df = pd.concat([pkt_size_df, tmp_df], ignore_index=True)
-        else:
-            pkt_size_df = tmp_df
-        #print(pkt_size_df)
-            
-   
+            logger.warning("Cannot close the point in time: " + str(e))
+
     # end of extraction
-    logger.info("\t> Found " + str(pkt_size_df.count()) + " packets")
-   
+    logger.info("\t> Found " + str(nb_pkts) + " packets")
+    pkt_size_df = pd.DataFrame(
+        [(devAddr, size, count) for (devAddr, size), count in counts.items()],
+        columns=['devAddr', 'pk_size', 'count']
+    )
+
     #result
     return(pkt_size_df)
- 
- 
- 
-           
+
+
+
+
 def plot_pkt_size_cdf(pkt_size_df):
     """ ECDF of the packet size
         
-    :param distribution: a pandas dataframe with the size of all packets 
+    :param pkt_size_df: a pandas dataframe with the columns pk_size and count (number of packets)
     
     """
 
@@ -163,7 +150,9 @@ def plot_pkt_size_cdf(pkt_size_df):
     sns.set(font_scale=1)
       
     g = sns.ecdfplot(
-        pkt_size_df,
+        data=pkt_size_df,
+        x='pk_size',
+        weights='count',        # one row per (devAddr, size)
         log_scale=False
     )
     plt.xlabel('Packet size (in bytes)', fontsize=12)
@@ -345,18 +334,13 @@ if __name__ == "__main__":
 
     #----- packet size ---------
     # distribution
-    pkt_size_df = es_query_get_pkt_size()
-    # length
-    # convert the phyPayload field in hexa and divide the number of chars per 2 to have the length (in bytes)
-    pkt_size_df['pk_size'] = df["phyPayload"].apply(
-        lambda x: (int)(len(base64.b64decode(x[0]).hex())/2)
-    )
-    # operators
+    pkt_size_df = es_query_get_pkt_size()      # size already computed from phyPayload
+    # operators (from the devAddr, unknown if no devAddr)
     pkt_size_df['operator'] = pkt_size_df['devAddr'].apply(
-        lambda x: lorawan_operators.find_operators(operators, x)
+        lambda x: lorawan_operators.find_operators(operators, x) if x is not None else "UNKOWN"
     )
     # pckt size distrbution (global)
-    plot_pkt_size_cdf(pkt_size_df['pk_size'])
+    plot_pkt_size_cdf(pkt_size_df)
     
 
     # aussi SF, etc;
