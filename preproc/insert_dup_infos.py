@@ -3,9 +3,22 @@
 """ Enrich the dataset with dup_infos fields .
 
 This scripts parses the dataset to identify duplicates
-Same Phypayload with less than 2 hours of diff are considered as duplicates
+Same Phypayload with less than OFFSET_MINUTES_MAX of diff are considered as duplicates
 They may have been received through different gateways.
 
+A packet is a duplicate of the previous packet (sorted by phyPayload, then time) if:
+- same phyPayload
+- same PHY parameters (spreading factor, bandwidth, code rate, frequency)
+- time difference with the previous packet <= OFFSET_MINUTES_MAX
+Then, copy_of is the _id of the original packet (the first one of the chain), else, copy_of is its own _id.
+
+One single pass over the index, sorted by (phyPayload, time):
+- the index is read through a point in time (consistent snapshot, unique tie-breaker: no packet skipped
+  at a page boundary, a chain of duplicates may span several pages)
+- the next page is fetched while the current one is processed, and the updates are pushed in background threads
+- only the documents whose dup_infos changes are updated (partial update: only the dup_infos field is sent)
+
+Usage: python3 insert_dup_infos.py [--index INDEX] [--since YYYY-MM-DD] [--window MINUTES] [--force] [--dry-run]
 """
 
 
@@ -13,24 +26,18 @@ __authors__ = ("Fabrice Theoleyre")
 __contact__ = ("fabrice.theoleyre@cnrs.fr")
 __copyright__ = "CNRS"
 __date__ = "2023"
-__version__= "1.0"
+__version__= "2.0"
 
 
 
 
-# import the config folder
 # import the config folder
 import sys
 sys.path.insert(1, '../config')
 sys.path.insert(1, '../tools')
 
 # elastic search for the queries
-from elasticsearch import Elasticsearch
-
-# numerical libraries
-import pandas as pd
-import matplotlib.pyplot as plt
-import numpy as np
+from elasticsearch.helpers import streaming_bulk
 
 # configuration parameters
 import myconfig
@@ -39,390 +46,206 @@ import myconfig
 import tools
 
 # format
-import requests, json, os, tarfile, pathlib
-from datetime import datetime, timedelta
-import flask
+import argparse, collections, time
+from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
 
 #logs
 import logging
 logger_dup = logging.getLogger('dupinfo')
-#logger_dup.basicConfig(stream=sys.stdout, level=logging.INFO)
 logger_dup.setLevel(logging.INFO)
 logging.basicConfig(stream=sys.stdout)
-
-# debug of the ES connection
-#logging.getLogger('elastic_transport.transport').setLevel(logging.INFO)
+logging.getLogger('elastic_transport.transport').setLevel(logging.WARNING)
 
 
-#profiling
-import cProfile
-    
 # parameters
-DUP_INFO_VERSION = "1.0"
-OFFSET_MINUTES_MAX = 60    # max offset to search for duplicates (length of the time window), number of minutes
-
-# BATCH_FULL = query with a min and max payload
-# BATCH_FULL False = batch to get the list of payloads, but then process individually each payload
-BATCH_FULL = True
-
-
-
-
+# version 1.0: window of 1, 0.5 then 60 minutes over time (same version number: the stored values were not consistent)
+# version 1.1: window of 1 minute. The copies received by several gateways arrive within 1 s; identical frames a few
+#              minutes apart are distinct transmissions (not duplicates)
+DUP_INFO_VERSION = "1.1"
+OFFSET_MINUTES_MAX = 1     # max offset to search for duplicates (length of the time window), number of minutes
+                           # NB: change DUP_INFO_VERSION with this value, all the documents are then updated
+BULK_CHUNK_SIZE = 5000     # number of updates per bulk request
+NB_BULK_THREADS = 4        # bulk requests pushed in parallel (background)
+PIT_KEEP_ALIVE = "10m"
+LOG_PERIOD_S = 60
+REQUEST_TIMEOUT_S = 120         # a request without answer is sent again (default of tools: 3000 s, the script may hang
+MAX_RETRIES = 5                 # on a dead connection). The updates are idempotent: a retry is safe
 
 
 
 
 ############################################################
-#           CONNECTION TO ES SERVER
+#           TOOLS
 ############################################################
 
 
-   
-def create_updated_entries(response):
+def parse_time(es_time):
+    """ ES time string -> datetime (fraction of second with 0 to 9 digits, e.g. 2020-10-05T19:08:35.262Z) """
+    try:
+        return(datetime.fromisoformat(es_time))
+    except ValueError:
+        return(datetime.strptime(tools.time.fixMicroseconds(es_time), tools.time.DATE_FORMAT_ELASTICSEARCH).replace(tzinfo=timezone.utc))
+
+
+def phy_params(source):
+    """ PHY parameters that must be identical for a duplicate """
+    txInfo = source.get('txInfo', {})
+    lora = txInfo.get('modulation', {}).get('lora', {})
+    return((lora.get('spreadingFactor'), lora.get('bandwidth'), lora.get('codeRate'), txInfo.get('frequency')))
+
+
+
+
+############################################################
+#           DUPLICATE DETECTION (streaming)
+############################################################
+
+
+class DupDetector:
+    """ Chains of duplicates, packet after packet (sorted by phyPayload, then time)
+
+    The state is kept from one page to the next one
     """
-    Search if the same phyPayload exists to mark other packets as duplicates
- 
-    """
-    # initialize the next bulk update query
-    bulk_update = []
-    
-    # critical error if a phyPayload wraps several queries and mqtt time diff not sufficient
-    if len(response) == tools.queries.QUERY_NB_RESULT and response[0]['_source']['phyPayload'] == response[-1]['_source']['phyPayload']:
 
-        diff_time = datetime.strptime(tools.time.fixMicroseconds(response[-1]['_source']['time']), tools.time.DATE_FORMAT_ELASTICSEARCH) - datetime.strptime(tools.time.fixMicroseconds(response[0]['_source']['time']), tools.time.DATE_FORMAT_ELASTICSEARCH)
-        
-        if (diff_time <= timedelta(minutes = OFFSET_MINUTES_MAX)):
-            logger_dup.critical("The time difference for phyPayload "+   + " is equal to " + str(diff_time))
-            logger_dup.critical("We may miss some duplicates -> let's top here")
-            exit(4)
+    def __init__(self, offset_minutes_max=OFFSET_MINUTES_MAX):
+        self.prev = None        # (phyPayload, phy params, time, copy_of) of the previous packet
+        self.max_offset = timedelta(minutes=offset_minutes_max)
 
-    
-    found = False   # used only for index=1, else, it is handled in the tests
-    previous_id = 0
-    for index in range(len(response)):
-        logger_dup.debug("_id=" + response[index]['_id'])
-        
-        if index >= 1:
-            # Same info (NB: the records are sorted by <phyPayload, time>
-            # Thus duplicates are contiguous
-            if (response[index-1]['_source']['phyPayload'] == response[index]['_source']['phyPayload']) and  (response[index-1]['_source']['txInfo']['modulation']['lora']['spreadingFactor'] == response[index]['_source']['txInfo']['modulation']['lora']['spreadingFactor']) and (response[index-1]['_source']['txInfo']['modulation']['lora']['bandwidth'] == response[index]['_source']['txInfo']['modulation']['lora']['bandwidth']) and (response[index-1]['_source']['txInfo']['modulation']['lora']['codeRate'] == response[index]['_source']['txInfo']['modulation']['lora']['codeRate']) and (response[index-1]['_source']['txInfo']['frequency'] == response[index]['_source']['txInfo']['frequency']):
-            
-                # compute the time difference between this record and the previous one
-                try:
-                    diff_time = datetime.strptime(tools.time.fixMicroseconds(response[index]['_source']['time']), tools.time.DATE_FORMAT_ELASTICSEARCH) - datetime.strptime(tools.time.fixMicroseconds(response[index-1]['_source']['time']), tools.time.DATE_FORMAT_ELASTICSEARCH)
-                    
-                except Exception as e :
-                    logger_dup.critical("An error occured when parsing the response -> "+ str(e))
-                    logger_dup.critical("response:")
-                    logger_dup.critical(json.dumps(response, sort_keys=True, indent=4))
-                    logger_dup.critical("index: " + str(index) + " id="+ response[index]['_id'])
-                    exit(7)
+    def next(self, doc_id, source):
+        """ :returns: the dup_infos of this packet """
+        phyPayload = source.get('phyPayload')
+        phy = phy_params(source)
+        t = parse_time(source['time'])
 
-                # this is a duplicate only if time diff acceptable + same PHY info
-                if (diff_time <= timedelta(minutes = OFFSET_MINUTES_MAX)):
-                    found = True
-                else:
-                    found = False
-            # PHY info differ -> not a duplicate
-            else:
-                found = False
+        found = self.prev is not None and phyPayload == self.prev[0] and phy == self.prev[1] and t - self.prev[2] <= self.max_offset
+        copy_of = self.prev[3] if found else doc_id
+        self.prev = (phyPayload, phy, t, copy_of)
 
-        # info on duplicates
-        dup_infos = {}
-        dup_infos['version']        = DUP_INFO_VERSION
-        dup_infos['is_duplicate']   = found
-        if (index == 0 or found is False) :
-            dup_infos['copy_of']                = response[index]['_id']
+        return({'version': DUP_INFO_VERSION, 'is_duplicate': found, 'copy_of': copy_of}, t)
+
+
+
+
+############################################################
+#           MAIN
+############################################################
+
+
+def search_page(clientES, pit_id, query, search_after):
+    return(clientES.search(
+        pit={"id": pit_id, "keep_alive": PIT_KEEP_ALIVE},
+        size=tools.queries.QUERY_NB_RESULT,
+        query=query,
+        source=["phyPayload", "time", "txInfo", "dup_infos"],
+        sort=[{"phyPayload.keyword": "asc"}, {"time": "asc"}],       # + the tie-breaker of the point in time
+        search_after=search_after,
+        request_cache=False,
+    ))
+
+
+def push_updates(clientES, actions):
+    """ bulk update (runs in a background thread) :returns: (nb updated, nb failed) """
+    updated, failed = 0, 0
+    for okay, result in streaming_bulk(client=clientES, actions=actions, chunk_size=BULK_CHUNK_SIZE, raise_on_error=False, max_retries=3):
+        if okay:
+            updated += 1
         else:
-            dup_infos['copy_of']                = previous_id
-        previous_id = dup_infos['copy_of']
-        
-        
-        #construct the next update for this id
-        req_update = {}
-        req_update = response[index]['_source']
-        req_update['_index']       = myconfig.index_name
-        req_update['_id']          = response[index]['_id']
-        req_update['dup_infos']    = dup_infos
-        logger_dup.debug(json.dumps(req_update, sort_keys=True, indent=4))
-        # insert this update to the current sequence
-        bulk_update.append(req_update)
-    
-    return(bulk_update)
-
-
-
-def get_nodupinfo_phyPayload_list():
-    """
-    Returns the phyPayloads in the dataset that has no dup_info field 
- 
-    """
-    
-    clientES = tools.elasticsearch_open_connection()
- 
-    response = clientES.search(
-        index=myconfig.index_name,
-        size=0, 
-        request_cache=False,
-        source=False,
-        query={
-            "bool": {
-                "must_not" : [
-                    {"match": {"dup_infos.version": DUP_INFO_VERSION}},
-                ],
-                "filter" :[
-                    {
-                        "range":{
-                            "time":{
-                                 "gte": "2025-08-01",
-                                 #"lte": "2020-12-30",
-                                 "format": "year_month_day",
-                            }
-                        }
-                    }
-                ]
-            }
-        },
-        aggs={
-            "list" : {
-                "composite": {
-                    "size": tools.queries.QUERY_NB_RESULT,
-                    "sources" : [
-                        { "phyPayload": { "terms": { "field": "phyPayload.keyword" } } }
-                    ]
-                },
-                "aggs":{
-                        "min_time": {
-                            "min" : { "field" : "time" }
-                        }
-                    }
-            }
-        },
-        sort=["phyPayload.keyword", "time"],
-    )
-    clientES.transport.close()
-    
-    # result
-    phyPayload_list = []
-    for elem in response['aggregations']['list']['buckets']:
-        result = {}
-        result['phyPayload']= elem['key']['phyPayload']
-        result['doc_count'] = elem['doc_count']
-        result['time'] = elem['min_time']['value_as_string']
-        phyPayload_list.append(result)
-        
-    #NB: the list may be empty if the query does not return any result
-    return(phyPayload_list)
-        
-
-
-
-
-#return all the packets with the corresponding payload, and a larger MQTT TIME
-def get_packets_with_payloads_mqtt_min(phyPayload_min, payload_max, time_min):
-    """
-    Returns the packets with the corresponding phyPayload and a time >= time_min - OFFSET_MINUTES_MAX
-  
-    :param phyPayload_min and max: the min and max phyPayloads to collect (lexicographically)
-
-    :param time_min: the time_min to read
-
-    """
-
-    # to detect all the duplicates, shift the time_min in the past!
-    time_min = (datetime.strptime(tools.time.fixMicroseconds(time_min), tools.time.DATE_FORMAT_ELASTICSEARCH) - timedelta(minutes=OFFSET_MINUTES_MAX)).strftime(tools.time.DATE_FORMAT_ELASTICSEARCH)
-
-    #all the fields for THIS payload, ranked by the time
-    response = clientES.search(
-        index=myconfig.index_name,
-        request_cache=False,
-        size=tools.queries.QUERY_NB_RESULT,
-        query={
-            "bool": {
-                "must" : [
-                    {"range": {
-                        "time": {
-                            "gte": time_min
-                        }
-                    }},
-                    {"range": {
-                        "phyPayload.keyword":{
-                           "gte": phyPayload_min,
-                           "lte": payload_max
-                        }
-                    }}
-                ]
-            }
-        },
-        pretty=True,
-        human=True,
-        #sort them by payload and chronologically
-        sort=["phyPayload.keyword", "time"],
-    )
-    
-    return(response)
-
-
-
-#return all the packets with the corresponding payload, and a larger MQTT TIME
-def get_packets_with_payload_mqtt_min(phyPayload, time_min):
-    """
-    Returns the packets with the corresponding phyPayloadS 
-  
-    :param phyPayload_min and max: the min and max phyPayloads to collect (lexicographically)
-
-    :param time_min: the time_min to read
-
-    """
-
-    # to detect all the duplicates, shift the time_min in the past!
-    time_min = (datetime.strptime(tools.time.fixMicroseconds(time_min), tools.time.DATE_FORMAT_ELASTICSEARCH) - timedelta(minutes=OFFSET_MINUTES_MAX)).strftime(tools.time.DATE_FORMAT_ELASTICSEARCH)
-
-    #all the fields for THIS payload, ranked by the time
-    response = clientES.search(
-        index=myconfig.index_name,
-        size=tools.queries.QUERY_NB_RESULT,
-        request_cache=False,
-        query={
-            "bool": {
-                "must" : [
-                    {"term": {"phyPayload.keyword": phyPayload}},
-                    {"range": {
-                        "time": {
-                            "gte": time_min
-                        }
-                    }}
-                ]
-            }
-        },
-        pretty=True,
-        human=True,
-        #sort them chronologically
-        sort=["time"],
-    )
-
-    return(response)
-
-
-############################################################
-#   SEARCH for records without dup_infos to update them
-############################################################
-
+            failed += 1
+            logger_dup.error("Update failed: " + str(result))
+    return(updated, failed)
 
 
 # executable
 if __name__ == "__main__":
     """
     Executes the script to insert duplicate info in the elastic search dataset
- 
+
     """
-    
+
+    parser = argparse.ArgumentParser(description="Insert the dup_infos field (duplicate detection) in the documents")
+    parser.add_argument('--index', default=myconfig.index_name, help="elastic search index (default: index_name in myconfig.py)")
+    parser.add_argument('--since', default=None, help="only update the packets received since this date (YYYY-MM-DD), the previous "
+                        + str(OFFSET_MINUTES_MAX) + " minutes are read to find their originals (default: the whole index)")
+    parser.add_argument('--window', type=float, default=OFFSET_MINUTES_MAX, help="max time between two copies of a packet, in minutes (default: "
+                        + str(OFFSET_MINUTES_MAX) + "), with --dry-run only (the stored values must all use the window of DUP_INFO_VERSION)")
+    parser.add_argument('--force', action='store_true', help="update all the documents, even if their dup_infos is unchanged")
+    parser.add_argument('--dry-run', action='store_true', help="write nothing: compare with the dup_infos already stored")
+    args = parser.parse_args()
+    if args.window != OFFSET_MINUTES_MAX and not args.dry_run:
+        parser.error("--window is only allowed with --dry-run (the window of version " + DUP_INFO_VERSION + " is " + str(OFFSET_MINUTES_MAX) + " minute(s))")
+
     #connections
-    clientES = tools.elasticsearch_open_connection()
+    clientES = tools.elasticsearch_open_connection().options(request_timeout=REQUEST_TIMEOUT_S, retry_on_timeout=True, max_retries=MAX_RETRIES)
 
-    # Scroll now all the documents of the elastic search index until there is no remainnig doc to handle
-    # Process per phyPayload
-    if BATCH_FULL:
-        count_pkts = 0
-        payload_min = ""
-        time_min = ""
-        
-        
-    while True:
-        
-        # retrieve 10K non handled phyPayloads (with their mqtt time and their doc_count)
-        phyPayload_list = get_nodupinfo_phyPayload_list()
-        logger_dup.info("New list of " + str(len(phyPayload_list)) + " payloads")
+    # the packets to read
+    since = None
+    if args.since is None:
+        query = {"match_all": {}}
+    else:
+        since = datetime.strptime(args.since, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        read_from = (since - timedelta(minutes=args.window)).strftime(tools.time.DATE_FORMAT_ELASTICSEARCH)
+        query = {"bool": {"filter": [{"range": {"time": {"gte": read_from}}}]}}
+    nb_docs = clientES.count(index=args.index, query=query)["count"]
+    logger_dup.info("Index " + args.index + ": " + str(nb_docs) + " documents to read" + (" [dry-run]" if args.dry_run else ""))
 
-        # no frame to be processed: all of them have a dup_infos field with the right version number
-        if len(phyPayload_list) == 0:
-            logger_dup.info("The dataset does not contain any phyPayload without a dup_info field (version="+ DUP_INFO_VERSION +")")
-            exit(0)
-                
-        # for each payload in the list
-        for phyPayload_info in phyPayload_list :
-            
-            if BATCH_FULL:
-                #logger_dup.info("\t> phyPayload_min=" + phyPayload_info['phyPayload'] + " doc_count=" + str(phyPayload_info['doc_count']) + " (total=" + str(count_pkts) + "), mintime=" + time_min)
+    stats = collections.Counter()
+    detector = DupDetector(args.window)
+    pit_id = clientES.open_point_in_time(index=args.index, keep_alive=PIT_KEEP_ALIVE)["id"]
+    reader = ThreadPoolExecutor(max_workers=1)                  # prefetch of the next page
+    writers = ThreadPoolExecutor(max_workers=NB_BULK_THREADS)   # bulk updates in background
+    pending = collections.deque()
+    start = last_log = time.monotonic()
 
-                # earliest time
-                logger_dup.debug("\t> " + phyPayload_info['time'] + " <? " + time_min + " payload="+ phyPayload_info['phyPayload']  + " nb_docs="+ str(phyPayload_info['doc_count']))
-                if time_min == "" or datetime.strptime(tools.time.fixMicroseconds(time_min), tools.time.DATE_FORMAT_ELASTICSEARCH) >  datetime.strptime(tools.time.fixMicroseconds(phyPayload_info['time']), tools.time.DATE_FORMAT_ELASTICSEARCH):
-                    time_min = phyPayload_info['time']
-                
-                #min payload
-                if payload_min == "" :
-                    payload_min = phyPayload_info['phyPayload']
-            
-                # number of packets
-                count_pkts = count_pkts + phyPayload_info['doc_count']
-                if (count_pkts < tools.queries.QUERY_NB_RESULT/2):
-                    continue
-            
-                #payload max
-                payload_max = phyPayload_info['phyPayload']
-           
-                #info
-                logger_dup.debug("\t> phyPayload_min=" + payload_min + " max=" + payload_max + " doc_count=" + str(count_pkts)+ ", batch mode")
-            # no bacth full (process individually each payload, not in batch mode)
-            else:
-                time_min = phyPayload_info['time']
-            
-                #info
-                logger_dup.debug("\t> phyPayload_min=" + phyPayload_info['phyPayload'] + " nb_docs=" + str(phyPayload_info['doc_count'])+ ", nobatch mode")
-            
-           
-            # now processs the batch
-            while True:
-                if BATCH_FULL:
-                    response = get_packets_with_payloads_mqtt_min(payload_min, payload_max, time_min)
-                else:
-                    response = get_packets_with_payload_mqtt_min(phyPayload_info['phyPayload'], time_min)
-                logger_dup.debug("\t> response: " +  str(len(response['hits']['hits'])) + " records")
-              
-                # add the is_duplicate field to each entry of this response
-                bulk_update = create_updated_entries(response['hits']['hits'])
+    try:
+        next_page = reader.submit(search_page, clientES, pit_id, query, None)
+        while True:
+            response = next_page.result()
+            pit_id = response.get("pit_id", pit_id)
+            hits = response["hits"]["hits"]
+            last_page = len(hits) < tools.queries.QUERY_NB_RESULT
+            if not last_page:
+                next_page = reader.submit(search_page, clientES, pit_id, query, hits[-1]["sort"])
 
-                #push the update
-                if len(bulk_update) > 0 :
-                    if BATCH_FULL:
-                          logger_dup.info("\t\tPush the update to the server ("+ str(len(bulk_update))+" records) (phyPayload_min="+ payload_min + " phyPayload_max="+ payload_max + " mqtt_min=" + time_min + ")")
-                    else:
-                        logger_dup.info("\t\tPush the update to the server ("+ str(len(bulk_update))+" records) (phyPayload="+ phyPayload_info['phyPayload'] + " mqtt_min=" + phyPayload_info['time'] + ")")
-                    tools.elasticsearch_push_updates(bulk_update)
-                    logger_dup.debug("\t\t... pushed ")
-                else:
-                    logger_dup.debug("\t\tNo update in this window (" + phyPayload_info['phyPayload'] + ")")
-                
-                # garbage collector
-                del bulk_update[:]
+            actions = []
+            for doc in hits:
+                source = doc["_source"]
+                dup_infos, t = detector.next(doc["_id"], source)
+                stats["read"] += 1
+                if since is not None and t < since:
+                    continue                    # only read to find the originals
+                stats["duplicates"] += dup_infos["is_duplicate"]
+                unchanged = source.get("dup_infos") == dup_infos
+                stats["unchanged" if unchanged else "changed"] += 1
+                if not args.dry_run and (args.force or not unchanged):
+                    actions.append({"_op_type": "update", "_index": args.index, "_id": doc["_id"], "doc": {"dup_infos": dup_infos}})
 
-                #no remaining response -> return in the main loop
-                if (len(response['hits']['hits']) < tools.queries.QUERY_NB_RESULT):
-                    logger_dup.debug("\t\tNo more packets to process for phyPayload_min="+phyPayload_info['phyPayload'])
-                    
-                    if BATCH_FULL:
-                        count_pkts = 0
-                        payload_min = ""
-                        time_min = ""
-                    break
+            #push the updates (bounded number of pending bulk requests: the memory remains bounded)
+            if len(actions) > 0:
+                pending.append(writers.submit(push_updates, clientES, actions))
+            while len(pending) > 2 * NB_BULK_THREADS or (last_page and len(pending) > 0):
+                updated, failed = pending.popleft().result()
+                stats["updated"] += updated
+                stats["failed"] += failed
 
-                # next min payload & mqtt time (depending on the case)
-                if BATCH_FULL:
-                    payload_min = response['hits']['hits'][-1]['_source']['phyPayload']
-                    logger_dup.debug(payload_min + " =?= " + response['hits']['hits'][-1]['_source']['time'])
-                else:
-                    time_min = response['hits']['hits'][-1]['_source']['time']
-                    
-        
+            if time.monotonic() - last_log > LOG_PERIOD_S:
+                logger_dup.info("\t" + str(stats["read"]) + "/" + str(nb_docs) + " documents read (" + str(round(stats["read"] / (time.monotonic() - start))) + " docs/s), " + str(stats["changed"]) + " changed")
+                last_log = time.monotonic()
+
+            if last_page:
+                break
+
+    except KeyboardInterrupt:
+        logger_dup.info("------- interrupted (ctrl-c): the documents already updated are kept, run again to continue -------")
+    finally:
+        reader.shutdown(wait=True, cancel_futures=True)
+        writers.shutdown(wait=True)
+        try:
+            clientES.close_point_in_time(id=pit_id)
+        except Exception as e:
+            logger_dup.warning("Cannot close the point in time: " + str(e))
+
+    duration = time.monotonic() - start
+    logger_dup.info("Done in " + str(round(duration)) + "s (" + str(round(stats["read"] / max(duration, 1e-9))) + " docs/s): " + str(dict(stats)))
     clientES.transport.close()
-    exit(0)
-  
-    
-    
-    
-       
-      
-     
-
-
+    exit(1 if stats["failed"] > 0 else 0)

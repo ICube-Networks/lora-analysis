@@ -2,18 +2,22 @@
 
 """ Enrich the dataset with extrainfos fields .
 
-This scripts parses the dataset to identify records (aka docs) that do not have extrainfo fields to update them.
-More precisely, it decodes the LoRaWAN frames to construct the extra_info.
+This scripts parses the dataset to identify records (aka docs) that do not have extrainfo fields
+(or an outdated version) to update them. More precisely, it decodes the LoRaWAN frames to construct the extra_info.
 
+One single pass over the documents to update:
+- the index is read through a point in time (consistent snapshot: the updated documents are not read again,
+  no refresh needed), split in NB_PROC slices processed in parallel (one process per slice)
+- each process decodes its frames, and pushes partial updates (only the extra_infos field is sent)
+
+Usage: python3 insert_extra_infos.py [--index INDEX] [--all] [--dry-run]
 """
 
 __authors__ = ("Fabrice Theoleyre")
 __contact__ = ("fabrice.theoleyre@cnrs.fr")
 __copyright__ = "CNRS"
 __date__ = "2023"
-__version__= "1.0"
-
-
+__version__= "2.0"
 
 
 
@@ -24,9 +28,7 @@ sys.path.insert(1, '../config')
 sys.path.insert(1, '../tools')
 
 # elastic search for the queries
-from elasticsearch import Elasticsearch
 from elasticsearch.helpers import streaming_bulk
-from elasticsearch.helpers import parallel_bulk
 # configuration parameters
 import myconfig
 
@@ -36,147 +38,174 @@ import lorawan_dissector
 # my tool functions in common for the analysis
 import tools
 
-# numerical libraries
-import pandas as pd
-import matplotlib.pyplot as plt
-import numpy as np
-
-# format
-import requests, json, os, tarfile, pathlib
-from datetime import datetime
-import matplotlib.dates as mdates
-import base64
+# sys
+import argparse, collections, signal, time
+import multiprocessing as mp
 
 #logs
 import logging
 LOGGER = logging.getLogger('dataset_decodeFrames')
 logging.basicConfig(stream=sys.stdout, level=logging.INFO)
+logging.getLogger('elastic_transport.transport').setLevel(logging.WARNING)
 
-import cProfile
-        
-logging.getLogger('elastic_transport.transport').setLevel(logging.INFO)
 
+
+# parameters
+NB_PROC = 8                     # number of slices (= processes) read in parallel
+BULK_CHUNK_SIZE = 2000          # number of updates per bulk request
+PIT_KEEP_ALIVE = "10m"          # the point in time must survive between two pages
+LOG_PERIOD_S = 60               # progress logs
+REQUEST_TIMEOUT_S = 120         # a request without answer is sent again (default of tools: 3000 s, the script may hang
+MAX_RETRIES = 5                 # on a dead connection). The updates are idempotent: a retry is safe
+
+# replace the whole extra_infos object (a partial "doc" update would merge it with the previous version:
+# obsolete sub fields would be kept)
+SCRIPT_SET_EXTRA_INFOS = "ctx._source.extra_infos = params.extra_infos"
 
 
 
 
 ############################################################
-#   SEARCH for records without extra_infos to update them
+#   ONE SLICE OF THE DOCUMENTS
 ############################################################
 
 
-def scroll_elastisearch_docs(clientES):
-    counter = 0
+def _worker_init():
+    """ ctrl-c is handled by the main process only (it terminates the pool) """
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
 
-    #search records without the right extra info version
-    response = clientES.options(
-        basic_auth=(myconfig.user, myconfig.password),
-    ).search(
-        index=myconfig.index_name,
-        size=tools.queries.QUERY_NB_RESULT,
-        query=tools.queries.QUERY_NOEXTRAINFO_EXIST,
-        request_cache=False,
-    )
 
-    # num of records
-    length = len(response['hits']['hits'])
-    #print("length:", length)
-    if (length == 0):
-        LOGGER.info("No remaining entry without the right extra_infos field (version=" +  lorawan_dissector.EXTRA_INFO_VERSION + ")")
-        return
-    
-    #extracts the mqtt-time of the last element to then scroll later
-    #last_record = datetime.strptime(response['hits']['hits'][length-1]['_source']['time'], tools.time.DATE_FORMAT_ELASTICSEARCH)
-    LOGGER.info("       > " + str(length) + " records")
+def process_slice(task):
+    """ Decode the frames of one slice of the documents, and push the updates
 
-    # reinit the next bulk update query
-    bulk_update = []
-    try:
-        LOGGER.debug(response['hits']['hits'][0]['_id'])
-        LOGGER.debug(response['hits']['hits'][0]['_source']['dup_infos']['copy_of'])
-        LOGGER.debug(response['hits']['hits'][0]['_source']['extra_infos'])
-        LOGGER.debug("------")
-    except (KeyError, AssertionError) as e:
-        LOGGER.error("Key error")
-        LOGGER.error("------")
+    :param task: (index, pit_id, slice_id, nb_slices, query, dry_run)
 
-    # one update per doc
-    for num, doc in enumerate(response['hits']['hits']):
-        counter = counter + 1
-        
-        # has this record already extra info with the right info?
-        try:
-            assert(doc['_source']['extra_infos']['version'] == lorawan_dissector.EXTRA_INFO_VERSION)
-            
-        except (KeyError, AssertionError) as e:
-            #LOGGER.info("** Decoding the Loraframe: The doc has no phyPayload")
-            #LOGGER.info(json.dumps(doc, sort_keys=True, indent=4))
+    :returns: counters (decoded, updated, failed, identical/different in dry-run mode)
+
+    :rtype: Counter
+    """
+
+    index, pit_id, slice_id, nb_slices, query, dry_run = task
+    clientES = tools.elasticsearch_open_connection().options(request_timeout=REQUEST_TIMEOUT_S, retry_on_timeout=True, max_retries=MAX_RETRIES)
+    stats = collections.Counter()
+    search_after = None
+    last_log = time.monotonic()
+
+    while True:
+        response = clientES.search(
+            pit={"id": pit_id, "keep_alive": PIT_KEEP_ALIVE},
+            slice={"id": slice_id, "max": nb_slices} if nb_slices > 1 else None,
+            size=tools.queries.QUERY_NB_RESULT,
+            query=query,
+            source=["phyPayload", "extra_infos"] if dry_run else ["phyPayload"],
+            sort=["_shard_doc"],
+            search_after=search_after,
+            request_cache=False,
+        )
+        hits = response["hits"]["hits"]
+
+        # one update per doc
+        actions = []
+        for doc in hits:
+            phyPayload = doc.get("_source", {}).get("phyPayload")
 
             #we MUST have phyPayload
-            if not doc.__contains__('_source') or not doc['_source'].__contains__('phyPayload'):
-                LOGGER.error("** Decoding the Loraframe: The doc has no phyPayload")
-                LOGGER.error(json.dumps(doc, sort_keys=True, indent=4))
-                print(doc.__contains__('_source'))
-                print(doc['_source'].__contains__('phyPayload'))
-                exit(2)
-              
-            #construct the next update for this id (decoding the LoRa frame)
-            req_update = doc['_source']
-            req_update['_index']         = myconfig.index_name
-            req_update['_id']            = doc['_id']
-            req_update['extra_infos']    = lorawan_dissector.process_phypayload(doc['_source']['phyPayload'])
-              
-            # insert this update to the current sequence
-            LOGGER.debug(json.dumps(req_update, sort_keys=True, indent=4))
-            bulk_update.append(req_update)
-            #LOGGER.debug(bulk_update)
-                
-    print("------")
-    
-    #push the update
-    #for okay, result in streaming_bulk(client=clientES_bulk, actions=bulk_update):
-    for okay, result in parallel_bulk(client=clientES, actions=bulk_update, chunk_size=2500, thread_count=4, refresh='wait_for'):
-        action, result = result.popitem()
-        
-        LOGGER.debug("action: ", action)
-        LOGGER.debug("result: ", result)
+            if phyPayload is None:
+                LOGGER.error("** Decoding the Loraframe: the doc " + doc["_id"] + " has no phyPayload")
+                stats["no_phyPayload"] += 1
+                continue
 
-        if not okay:
-            LOGGER.error("Update failed: ", result["_id"])
+            extra_infos = lorawan_dissector.process_phypayload(phyPayload)
+            stats["decoded"] += 1
 
-    exit(0)
-    
-    #stops if we have less than QUERY_SIZE elements, it was the last response
-    if (length < tools.queries.QUERY_NB_RESULT):
-        LOGGER.info("No remaining entry without the right extra_infos field (version=" +  lorawan_dissector.EXTRA_INFO_VERSION + ")")
-        LOGGER.info("Last bulk contained " + str(length) + " entries")
-        return
+            if dry_run:
+                stats["identical" if doc["_source"].get("extra_infos") == extra_infos else "different"] += 1
+            else:
+                actions.append({
+                    "_op_type": "update",
+                    "_index": index,
+                    "_id": doc["_id"],
+                    "script": {"source": SCRIPT_SET_EXTRA_INFOS, "lang": "painless", "params": {"extra_infos": extra_infos}},
+                })
+
+        #push the updates
+        if len(actions) > 0:
+            for okay, result in streaming_bulk(client=clientES, actions=actions, chunk_size=BULK_CHUNK_SIZE, raise_on_error=False, max_retries=3):
+                if okay:
+                    stats["updated"] += 1
+                else:
+                    stats["failed"] += 1
+                    LOGGER.error("Update failed: " + str(result))
+
+        if time.monotonic() - last_log > LOG_PERIOD_S:
+            LOGGER.info("\tslice " + str(slice_id) + ": " + str(stats["decoded"]) + " documents decoded")
+            last_log = time.monotonic()
+
+        # last page
+        if len(hits) < tools.queries.QUERY_NB_RESULT:
+            break
+        search_after = hits[-1]["sort"]
+
+    clientES.transport.close()
+    return(stats)
+
+
+
+
+############################################################
+#   MAIN
+############################################################
+
+
+def query_docs(reprocess_all):
+    """ documents to decode: LoRa frames without extra_infos in the current version (or all the LoRa frames) """
+    if reprocess_all:
+        return({"bool": {"filter": [{"match": {"txInfo.modulation.type": "LORA"}}]}})
+    return(tools.queries.QUERY_NOEXTRAINFO_EXIST)
 
 
 # executable
 if __name__ == "__main__":
-    """Executes the script to plot the histogram of the number of packets per SF
- 
+    """Decode the LoRaWAN frames of the documents without (up to date) extra_infos, and update them
     """
-     
 
-    ############################################################
-    #           CONNECTION TO ES SERVER
-    ############################################################
-
-
+    parser = argparse.ArgumentParser(description="Insert the extra_infos field (decoded LoRaWAN frame) in the documents")
+    parser.add_argument('--index', default=myconfig.index_name, help="elastic search index (default: index_name in myconfig.py)")
+    parser.add_argument('--all', action='store_true', help="decode all the LoRa frames, even those already up to date")
+    parser.add_argument('--dry-run', action='store_true', help="write nothing: compare the decoded frames with the extra_infos already stored")
+    parser.add_argument('--nb-proc', type=int, default=NB_PROC, help="number of slices processed in parallel")
+    args = parser.parse_args()
 
     #elastic connection
-    DEBUG_ES = False
-    clientES = tools.elasticsearch_open_connection()
+    clientES = tools.elasticsearch_open_connection().options(request_timeout=REQUEST_TIMEOUT_S, retry_on_timeout=True, max_retries=MAX_RETRIES)
+    query = query_docs(args.all)
+    nb_docs = clientES.count(index=args.index, query=query)["count"]
+    LOGGER.info("Index " + args.index + ": " + str(nb_docs) + " documents to decode (extra_infos version=" + lorawan_dissector.EXTRA_INFO_VERSION + ")" + (" [dry-run]" if args.dry_run else ""))
+    if nb_docs == 0:
+        LOGGER.info("No remaining entry without the right extra_infos field")
+        exit(0)
 
-    # Scroll all the documents of the elastic search index
-    LOGGER.info("Start scrolling the records")
-    counter = 0
-    while True:
-        scroll_elastisearch_docs(clientES)
-        #cProfile.run('scroll_elastisearch_docs(clientES)')
+    # one point in time shared by all the slices
+    pit_id = clientES.open_point_in_time(index=args.index, keep_alive=PIT_KEEP_ALIVE)["id"]
+    start = time.monotonic()
+    stats = collections.Counter()
+    pool = mp.Pool(args.nb_proc, initializer=_worker_init)
+    try:
+        tasks = [(args.index, pit_id, i, args.nb_proc, query, args.dry_run) for i in range(args.nb_proc)]
+        for s in pool.imap_unordered(process_slice, tasks):
+            stats += s
+        pool.close()
+    except KeyboardInterrupt:
+        LOGGER.info("------- interrupted (ctrl-c): the documents already updated are kept, run again to continue -------")
+        pool.terminate()
+    finally:
+        pool.join()
+        try:
+            clientES.close_point_in_time(id=pit_id)
+        except Exception as e:
+            LOGGER.warning("Cannot close the point in time: " + str(e))
 
-
+    duration = time.monotonic() - start
+    LOGGER.info("Done in " + str(round(duration)) + "s (" + str(round(stats["decoded"] / max(duration, 1e-9))) + " docs/s): " + str(dict(stats)))
     clientES.transport.close()
-    exit(0)
+    exit(1 if stats["failed"] > 0 else 0)
