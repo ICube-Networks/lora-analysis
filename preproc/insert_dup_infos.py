@@ -97,8 +97,8 @@ def parse_time(es_time):
 
 def phy_params(source):
     """ PHY parameters that must be identical for a duplicate """
-    txInfo = source.get('txInfo', {})
-    lora = txInfo.get('modulation', {}).get('lora', {})
+    txInfo = source.get('txInfo') or {}
+    lora = (txInfo.get('modulation') or {}).get('lora') or {}      # FSK frames: "lora": null
     return((lora.get('spreadingFactor'), lora.get('bandwidth'), lora.get('codeRate'), txInfo.get('frequency')))
 
 
